@@ -1,0 +1,21 @@
+{
+  "name": "vtl-content-server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "tool": "cargo +stable run --locked --release --",
+    "build": "npm run tool -- build",
+    "verify": "npm run tool -- verify",
+    "demo": "node scripts/deploy.mjs demo",
+    "demo:dev": "wrangler dev --local --assets .workspace/demo/dist",
+    "demo:dry-run": "wrangler deploy --dry-run --assets .workspace/demo/dist",
+    "dev": "wrangler dev",
+    "deploy": "node scripts/deploy.mjs deploy",
+    "recover": "node scripts/deploy.mjs recover",
+    "gc": "npm run tool -- gc",
+    "test": "cargo +stable test --locked && node --test tests/interop.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "vtl-content"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+fastcdc = "5"
+jsonschema = { version = "0.37", default-features = false }
+p521 = { version = "0.13", features = ["ecdsa", "pem"] }
+pkcs8 = { version = "0.10", features = ["pem"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "1"
+
+[dev-dependencies]
+tempfile = "3"

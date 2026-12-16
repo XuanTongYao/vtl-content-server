@@ -1,0 +1,10 @@
+/target/
+/node_modules/
+/.wrangler/
+/.workspace/
+/dist/
+/keys/
+*.pem
+.env*
+.dev.vars*
+*.log

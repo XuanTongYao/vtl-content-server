@@ -1,0 +1,8 @@
+/products/*
+  Cache-Control: public, max-age=0, must-revalidate
+
+/manifests/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/objects/*
+  Cache-Control: public, max-age=31536000, immutable
