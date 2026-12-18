@@ -13,13 +13,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn key_dir() -> Result<PathBuf> {
-    if let Some(path) = env::var_os("VTL_KEYS_DIR") {
-        return Ok(path.into());
-    }
-    Ok(env::home_dir()
-        .context("home directory not found")?
-        .join(".vtl-content-server/keys"))
+fn key_dir() -> PathBuf {
+    env::var_os("VTL_KEYS_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("../keys"))
 }
 
 pub fn run() -> Result<()> {
@@ -31,15 +29,15 @@ pub fn run() -> Result<()> {
     lock.try_lock()
         .context("another local operation is running")?;
     match op {
-        "build" | "prepare" | "demo" => build(op, &key_dir()?),
+        "build" | "prepare" | "locals" => build(op, &key_dir()),
         "gc" => Cache::load(work)?.gc(),
-        "verify" => verify::site(Path::new("dist"), &key_dir()?),
+        "verify" => verify::site(Path::new("dist"), &key_dir()),
         "confirm" | "discard" => ledger::resolve(
             args.get(1).context("candidate id required")?,
             op == "confirm",
         ),
         _ => bail!(
-            "usage: vtl-content build | verify | gc (use npm run demo/deploy/recover for publication workflows)"
+            "usage: vtl-content locals | build | verify | gc (use npm run deploy/recover for publication workflows)"
         ),
     }
 }
@@ -52,18 +50,17 @@ fn write_asset(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 }
 
 fn build(op: &str, keys: &Path) -> Result<()> {
-    let demo = op == "demo";
-    let (root, work, dist) = if demo {
+    let locals = op == "locals";
+    let (work, dist) = if locals {
         (
-            "examples",
-            Path::new(".workspace/demo"),
-            Path::new(".workspace/demo/dist"),
+            Path::new(".workspace/locals"),
+            Path::new(".workspace/locals/dist"),
         )
     } else {
-        ("products", Path::new(".workspace"), Path::new("dist"))
+        (Path::new(".workspace"), Path::new("dist"))
     };
     let mut ledger = Ledger::default();
-    if !demo {
+    if !locals {
         ensure!(
             ledger::reference(PENDING)?.is_none(),
             "pending deployment: run npm run recover"
@@ -73,10 +70,19 @@ fn build(op: &str, keys: &Path) -> Result<()> {
             ledger.previous = Some(id);
         }
     }
-    let mut blobs = Blobs::open()?;
-    let (head, inputs) = source::snapshot(root, &mut blobs)?;
-    println!("Building {root} at {head}");
-    ledger.source = head;
+    let mut blobs = if locals {
+        Blobs::Worktree
+    } else {
+        Blobs::products()?
+    };
+    match &blobs {
+        Blobs::Worktree => println!("Building locals from the working tree"),
+        Blobs::Git { head, .. } => {
+            println!("Building products at {head}");
+            ledger.source.clone_from(head);
+        }
+    }
+    let inputs = source::snapshot(&mut blobs)?;
     let stage = work.join("staging");
     let backup = work.join("previous");
     // Finish an interrupted directory swap before starting a new one.
@@ -88,15 +94,19 @@ fn build(op: &str, keys: &Path) -> Result<()> {
     }
     fs::create_dir_all(&stage)?;
     write_asset(&stage, "_headers", verify::HEADERS)?;
-    let mut cache = Cache::load(work)?;
+    let mut cache = if locals {
+        Cache::new(work)
+    } else {
+        Cache::load(work)?
+    };
     let mut products = BTreeMap::<String, Vec<Package>>::new();
     for (variant, input) in inputs {
         let mut versions = Versions::default();
         for (v, entries) in input.versions {
             let mut files = Vec::with_capacity(entries.len());
-            for (path, oid) in entries {
+            for (path, id) in entries {
                 let data = cache
-                    .materialize(&oid, &mut blobs, &stage)
+                    .materialize(&id, &mut blobs, &stage)
                     .with_context(|| format!("{}: {path}", variant.key(&v.to_string())))?;
                 files.push(File { path, data });
             }
@@ -123,6 +133,15 @@ fn build(op: &str, keys: &Path) -> Result<()> {
     for (product, packages) in products {
         let dir = keys.join(&product);
         let key = ProductKey::load(&dir)?;
+        if locals {
+            let private = dir.join("private.pem");
+            ensure!(
+                private.is_file(),
+                "Missing local signing key: {}",
+                private.display()
+            );
+            println!("Verification key: {}", dir.join("public.pem").display());
+        }
         let index = Index {
             schema_version: 1,
             product: product.clone(),
@@ -145,7 +164,9 @@ fn build(op: &str, keys: &Path) -> Result<()> {
         println!("Removed product: {removed}");
     }
     verify::site(&stage, keys)?;
-    ledger.objects = cache.save()?;
+    if !locals {
+        ledger.objects = cache.save()?;
+    }
     if backup.exists() {
         fs::remove_dir_all(&backup)?;
     }

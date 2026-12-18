@@ -3,7 +3,6 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 
 const digest = data => createHash('sha512').update(data).digest('hex');
-const pathFor = (folder, sha, ext) => folder + '/' + sha.slice(0, 2) + '/' + sha + ext;
 
 async function fetchChecked(base, path, sha, immutable) {
   for (let attempt = 0; ; attempt++) {
@@ -35,8 +34,8 @@ export async function checkSite(url, record, previous) {
   const known = new Set(previous.objects);
   const sampled = new Set();
   for (const [product, jws] of Object.entries(record.indexes)) {
-    const path = 'products/' + product + '/index.json';
-    const raw = readFileSync('dist/' + path);
+    const path = 'products/' + encodeURIComponent(product) + '/index.json';
+    const raw = readFileSync('dist/products/' + product + '/index.json');
     const signed = JSON.parse(raw);
     if (['protected', 'payload', 'signature'].some(k => signed[k] !== jws[k])) {
       throw Error(path + ' differs from the pending release');
@@ -49,11 +48,11 @@ export async function checkSite(url, record, previous) {
       const added = versions.filter(v => !previous.hashes?.[prefix + v.version]);
       const sample = added.length ? added : [versions.find(v => v.version === pkg.current)];
       for (const { manifest_sha512: sha } of sample) {
-        const manifest = JSON.parse(await fetchChecked(base, pathFor('manifests', sha, '.json'), sha, true));
+        const manifest = JSON.parse(await fetchChecked(base, `manifests/${sha}.json`, sha, true));
         const chunks = manifest.files.flatMap(file => file.chunks);
         const chunk = chunks.find(c => !known.has(c.sha512) && !sampled.has(c.sha512)) ?? chunks[0];
         if (chunk && !sampled.has(chunk.sha512)) {
-          await fetchChecked(base, pathFor('objects', chunk.sha512, '.bin'), chunk.sha512, true);
+          await fetchChecked(base, `objects/${chunk.sha512}.bin`, chunk.sha512, true);
           sampled.add(chunk.sha512);
         }
       }

@@ -78,13 +78,15 @@ impl Repo {
         );
     }
 
+    fn tool(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vtl-content"));
+        cmd.current_dir(self.0.path().join("code"))
+            .env_remove("VTL_KEYS_DIR");
+        cmd
+    }
+
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_vtl-content"))
-            .args(args)
-            .current_dir(self.0.path().join("code"))
-            .env("VTL_KEYS_DIR", self.0.path().join("keys"))
-            .output()
-            .unwrap()
+        self.tool().args(args).output().unwrap()
     }
 
     fn fails(&self, op: &str, msg: &str) {
@@ -114,6 +116,169 @@ impl Repo {
 }
 
 #[test]
+fn locals_use_existing_keys_and_stay_out_of_releases() {
+    let repo = Repo::new();
+    let root = repo.0.path();
+    let unit = root.join("content/locals/game/base");
+    write(
+        unit.join("package.toml"),
+        "schema_version=1\npackage='base'\ncurrent='1.0.0'\n",
+    );
+    write(unit.join("versions/1.0.0/data"), b"local");
+    repo.commit();
+    let missing = root.join("missing-keys");
+    let output = repo
+        .tool()
+        .env("VTL_KEYS_DIR", &missing)
+        .arg("locals")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("public.pem"));
+    assert!(!missing.exists());
+    let keys = root.join("keys/game");
+    let pem = fs::read(keys.join("public.pem")).unwrap();
+    success(repo.run(&["locals"]));
+    let dist = root.join("code/.workspace/locals/dist");
+    let index = dist.join("products/game/index.json");
+    let saved = fs::read(&index).unwrap();
+    for (dir, ext) in [("manifests", ".json"), ("objects", ".bin")] {
+        let paths = fs::read_dir(dist.join(dir))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(paths.len(), 1);
+        let path = paths[0].path();
+        let file = path.file_name().unwrap().to_str().unwrap();
+        let hash = file.strip_suffix(ext).unwrap();
+        assert_eq!(hash.len(), 128);
+        assert!(
+            hash.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert!(path.is_file());
+    }
+    fs::remove_file(keys.join("private.pem")).unwrap();
+    repo.fails("locals", "private.pem");
+    assert!(!keys.join("private.pem").exists());
+    assert_eq!(fs::read(keys.join("public.pem")).unwrap(), pem);
+    assert_eq!(fs::read(index).unwrap(), saved);
+    repo.fails("build", "no committed packages under products/");
+    assert!(!root.join("code/dist").exists());
+    assert!(repo.git(&["for-each-ref", "refs/vtl/"]).is_empty());
+}
+
+#[test]
+fn locals_read_the_worktree_without_changing_git() {
+    let repo = Repo::new();
+    let root = repo.0.path();
+    let unit = root.join("content/locals/game/base");
+    let config = unit.join("package.toml");
+    let data = unit.join("versions/1.0.0/data");
+    let removed = unit.join("versions/1.0.0/removed");
+    let dist = root.join("code/.workspace/locals/dist");
+    write(root.join("content/.gitignore"), "*.tmp\n");
+    write(
+        &config,
+        "schema_version=1\npackage='base'\ncurrent='1.0.0'\n",
+    );
+    write(&data, b"original");
+    write(&removed, b"obsolete");
+    success(repo.run(&["locals"]));
+    repo.commit();
+
+    write(&data, b"staged");
+    repo.git(&["add", "locals"]);
+    write(&data, b"edited");
+    fs::remove_file(&removed).unwrap();
+    write(
+        &config,
+        "schema_version=1\npackage='base'\ncurrent='1.1.0'\n",
+    );
+    write(unit.join("versions/1.1.0/新文件.bin"), [0, 255, 13, 10]);
+    write(unit.join("versions/1.1.0/skip.tmp"), b"ignored");
+    repo.put("unfinished", b"outside locals");
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    let status = repo.git(&["status", "--porcelain", "-uall"]);
+    let staged = repo.git(&["ls-files", "--stage"]);
+    success(repo.run(&["locals"]));
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(repo.git(&["status", "--porcelain", "-uall"]), status);
+    assert_eq!(repo.git(&["ls-files", "--stage"]), staged);
+    assert!(repo.git(&["for-each-ref", "refs/vtl/"]).is_empty());
+
+    let raw = fs::read(dist.join("products/game/index.json")).unwrap();
+    let jws: Value = serde_json::from_slice(&raw).unwrap();
+    let payload = B64.decode(jws["payload"].as_str().unwrap()).unwrap();
+    let index: Value = serde_json::from_slice(&payload).unwrap();
+    let pkg = &index["packages"][0];
+    assert_eq!(pkg["current"], "1.1.0");
+    let releases = pkg["versions"]["stable"].as_array().unwrap();
+    assert_eq!(releases.len(), 2);
+    for (release, name, bytes) in [
+        (&releases[0], "新文件.bin", &[0, 255, 13, 10][..]),
+        (&releases[1], "data", &b"edited"[..]),
+    ] {
+        let sha = release["manifest_sha512"].as_str().unwrap();
+        let raw = fs::read(dist.join(format!("manifests/{sha}.json"))).unwrap();
+        let manifest: Value = serde_json::from_slice(&raw).unwrap();
+        let files = manifest["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], name);
+        let hash = files[0]["chunks"][0]["sha512"].as_str().unwrap();
+        assert_eq!(
+            fs::read(dist.join(format!("objects/{hash}.bin"))).unwrap(),
+            bytes
+        );
+    }
+    write(&config, "schema_version=2\n");
+    repo.fails("locals", "schema");
+    assert_eq!(
+        fs::read(dist.join("products/game/index.json")).unwrap(),
+        raw
+    );
+}
+
+#[test]
+fn only_dirty_products_block_build_and_prepare() {
+    let repo = Repo::new();
+    let root = repo.0.path().join("content");
+    let path = "game/base/versions/1.0.0/data";
+    repo.config("game/base", "1.0.0", "");
+    repo.put(path, b"original");
+    write(root.join(".gitignore"), "*.tmp\n");
+    write(root.join("README.md"), "initial");
+    repo.commit();
+    write(root.join("README.md"), "edited");
+    write(root.join("locals/draft"), "local");
+    repo.git(&["add", "locals"]);
+    repo.put("ignore.tmp", b"ignored");
+    success(repo.run(&["build"]));
+    repo.publish();
+    let saved = repo.raw("products/game/index.json");
+    let check = || {
+        for op in ["build", "prepare"] {
+            repo.fails(op, "uncommitted changes under products/");
+        }
+        assert!(repo.git(&["for-each-ref", "refs/vtl/pending"]).is_empty());
+        assert_eq!(repo.raw("products/game/index.json"), saved);
+    };
+    repo.put("new/file", b"untracked");
+    check();
+    fs::remove_file(root.join("products/new/file")).unwrap();
+    repo.put(path, b"edited");
+    check();
+    repo.git(&["add", "products"]);
+    check();
+    repo.put(path, b"original");
+    check();
+    repo.git(&["add", "products"]);
+    fs::remove_file(root.join("products").join(path)).unwrap();
+    check();
+    success(repo.run(&["verify"]));
+}
+
+#[test]
 #[ignore = "creates a temporary 4 GiB Git blob, run in release mode"]
 fn large_committed_file() {
     let repo = Repo::new();
@@ -135,7 +300,7 @@ fn large_committed_file() {
     let sha = index["packages"][0]["versions"]["stable"][0]["manifest_sha512"]
         .as_str()
         .unwrap();
-    let raw = repo.raw(&format!("manifests/{}/{sha}.json", &sha[..2]));
+    let raw = repo.raw(&format!("manifests/{sha}.json"));
     let file = &serde_json::from_slice::<Value>(&raw).unwrap()["files"][0];
     assert_eq!(file["size"], size);
     assert!(file["chunks"].as_array().unwrap().len() > 256);
@@ -166,10 +331,7 @@ fn grouping_git_snapshot_and_cross_product_reuse() {
         repo.put(&format!("{path}/versions/1.0.0/empty"), []);
     }
     repo.commit();
-    repo.put("game/base/versions/1.0.0/a", "not committed");
-    repo.put("game/base/versions/1.0.0/extra", "not tracked");
     let output = repo.run(&["build"]);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("ignoring uncommitted"));
     assert!(success(output).contains("11/20000 assets"));
     let index = repo.index();
     let pkg = &index["packages"][1];
@@ -215,7 +377,13 @@ fn history_survives_exclusion_deletion_and_rollback() {
     repo.put("game/pkg/versions/2.0.0/data", "new");
     repo.commit();
     repo.publish();
-    success(repo.run(&["gc"]));
+    let cache = repo.0.path().join("code/.workspace/objects");
+    let other = cache.join("unrelated.bin");
+    write(&other, "keep");
+    assert!(success(repo.run(&["gc"])).contains("Removed 1 unreferenced"));
+    assert!(other.is_file());
+    assert_eq!(fs::read_dir(cache).unwrap().count(), 2);
+    success(repo.run(&["verify"]));
     assert_eq!(
         repo.index()["packages"][0]["versions"]["stable"]
             .as_array()
@@ -242,6 +410,68 @@ fn history_survives_exclusion_deletion_and_rollback() {
         serde_json::from_slice::<Value>(&repo.raw("products/game/index.json")).unwrap()["payload"]
     );
     repo.publish();
+}
+
+#[test]
+fn package_names_preserve_unicode_and_release_identity() {
+    let repo = Repo::new();
+    let package = "语音包 / Japanese #1 🎧";
+    repo.put(
+        "game/base/package.toml",
+        format!("schema_version=1\npackage='{package}'\ncurrent='1.0.0'\n"),
+    );
+    let path = "game/base/versions/1.0.0/音轨.bin";
+    repo.put(path, b"original");
+    repo.commit();
+    repo.publish();
+    success(repo.run(&["verify"]));
+    let index = repo.index();
+    let pkg = &index["packages"][0];
+    assert_eq!(pkg["package"], package);
+    let hash = pkg["versions"]["stable"][0]["manifest_sha512"]
+        .as_str()
+        .unwrap();
+    let raw = repo.raw(&format!("manifests/{hash}.json"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw).unwrap()["package"],
+        package
+    );
+    repo.put(path, b"edited");
+    repo.commit();
+    repo.fails("build", "immutable published version");
+}
+
+#[test]
+fn locals_reject_blank_names_and_preserve_platform_rules() {
+    let repo = Repo::new();
+    let locals = repo.0.path().join("content/locals");
+    let config = locals.join("game/base/package.toml");
+    write(locals.join("game/base/versions/1.0.0/data"), b"content");
+    for package in ["", "  ", "\\t", "\u{3000}\u{a0}", "\u{0085}"] {
+        write(
+            &config,
+            format!("schema_version=1\npackage=\"{package}\"\ncurrent='1.0.0'\n"),
+        );
+        let result = repo.run(&["locals"]);
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success()
+                && (err.contains("schema /package") || err.contains("empty or blank package name")),
+            "{package:?}: {err}"
+        );
+    }
+    write(
+        &config,
+        "schema_version=1\npackage='Base'\nplatform='Win64'\ncurrent='1.0.0'\n",
+    );
+    repo.fails("locals", "schema /platform");
+    write(
+        &config,
+        "schema_version=1\npackage='Base'\ncurrent='1.0.0'\n",
+    );
+    success(repo.run(&["locals"]));
+    write(locals.join("\u{3000}/base/package.toml"), b"");
+    repo.fails("locals", "invalid product directory");
 }
 
 #[test]
@@ -285,10 +515,10 @@ fn signature_manifest_and_chunk_tampering() {
     let h = index["packages"][0]["versions"]["stable"][0]["manifest_sha512"]
         .as_str()
         .unwrap();
-    let manifest = format!("manifests/{}/{h}.json", &h[..2]);
+    let manifest = format!("manifests/{h}.json");
     let doc: Value = serde_json::from_slice(&repo.raw(&manifest)).unwrap();
     let c = doc["files"][0]["chunks"][0]["sha512"].as_str().unwrap();
-    let object = format!("objects/{}/{c}.bin", &c[..2]);
+    let object = format!("objects/{c}.bin");
     for (path, msg) in [(&manifest, "manifest digest"), (&object, "chunk digest")] {
         let saved = repo.raw(path);
         let location = repo.0.path().join("code/dist").join(path);

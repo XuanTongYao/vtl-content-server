@@ -1,74 +1,150 @@
 # VTL Content Server
 
-Rust 在本地读取隔壁 `content/` 仓库的 Git 提交，生成完整的公开静态站点。Wrangler 直接上传至 Cloudflare Workers Static Assets。站点无需 Worker 入口、数据库、管理后台或 GitHub 自动构建。
+VTL 在本地把多个游戏或软件的版本文件构建成静态站点，通过 Cloudflare Workers Static Assets 提供产品索引、版本清单和文件分块。
+
+## 准备签名密钥
+
+每个产品需要一对 P-521 密钥。如果文件和哈希值被一起替换，单靠哈希无法发现篡改。构建器用私钥签署产品索引 `index.json`，下载方用预先信任的公钥验证索引，再按索引中的 SHA-512 校验清单，最后按清单校验文件和分块。
+
+请独立分发公钥。签名无法阻止旧索引被重放，也不会加密文件。发布到站点的内容全部公开。
+
+`code/` 和 `content/` 是两个并列的 Git 仓库。本地演练和正式构建默认从同级的 `keys/<产品 ID>/` 读取密钥。下文的命令均在 `code/` 下运行。
+
+```text
+vtl-content-server/
+├── code/                        # 在这里运行 npm 命令
+├── content/
+│   ├── locals/demo/             # 本地演练
+│   └── products/game-a/         # 正式内容示例
+└── keys/
+    ├── demo/
+    │   ├── private.pem
+    │   └── public.pem
+    └── game-a/
+        ├── private.pem
+        └── public.pem
+```
+
+- `private.pem` 是未加密的 PKCS#8 PEM 私钥。限制读取权限并单独备份，切勿提交到 Git 或上传到站点。
+- `public.pem` 是对应的 SPKI PEM 公钥。演练和正式产品请使用不同的产品 ID 和密钥对。
+
+构建命令不会生成密钥。演练时每个产品都需要两个文件。正式构建始终需要公钥，能复用有效签名时可以不读取私钥。
+
+如需更改密钥根目录，可在 PowerShell 执行 `$env:VTL_KEYS_DIR = 'D:\VTL-Keys'`。此时 `demo` 的密钥应放在 `D:\VTL-Keys\demo\`。相对路径从 `code/` 解析，变量未设置或为空时使用 `../keys/`。
+
+<details>
+<summary>首次生成密钥（PowerShell 和 Node.js）</summary>
+
+下面的命令为 `demo` 生成密钥。为其他产品生成时，将最后一行的 `'demo'` 替换为原始产品名，例如 `'星际 Demo#1'`。如果产品密钥目录已存在，命令会停止，避免覆盖原有密钥。
+
+```powershell
+@'
+const { mkdirSync, writeFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { generateKeyPairSync } = require('node:crypto');
+const root = process.env.VTL_KEYS_DIR || '../keys';
+const dir = join(root, process.argv[2]);
+mkdirSync(root, { recursive: true });
+mkdirSync(dir);
+const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'secp521r1' });
+writeFileSync(join(dir, 'private.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }), { flag: 'wx', mode: 0o600 });
+writeFileSync(join(dir, 'public.pem'), publicKey.export({ type: 'spki', format: 'pem' }), { flag: 'wx' });
+'@ | node --input-type=commonjs - 'demo'
+```
+
+</details>
 
 ## 本地演练
 
-使用 Git、rustup 管理的 Rust Stable、Node.js 和 npm。本项目在 Windows、Rust 1.99.1、Node.js 26 上验证。从 `code/` 执行下列命令，首次运行会下载依赖。
+安装 Git、由 rustup 管理的 Rust stable、Node.js 22.19.0 或更高版本和 npm。准备好 `demo` 的密钥后运行以下命令。
 
 ```powershell
-npm ci
-npm run demo
-npm run demo:dry-run
-npm run demo:dev
+npm ci                  # 安装锁定的依赖
+npm run locals          # 构建并验证本地站点
+npm run locals:dry-run  # 检查部署包，不上传
+npm run locals:dev      # 启动本地预览
 ```
 
-打开 Wrangler 输出的本地地址并访问 `/products/demo/index.json`。按 Ctrl+C 结束预览。示例来自 `../content/examples`，使用临时 P-521 密钥，独立输出到 `.workspace/demo/dist/`。每次演练重新生成密钥，演练完成后删除临时密钥，生成的索引签名会变化。示例不会写入正式发布历史。
+在 Wrangler 输出的地址后加上 `/products/demo/index.json`。看到 `protected`、`payload`、`signature` 三个字段即表示已读到[产品索引](#公开格式)。按 Ctrl+C 停止预览。
+
+| 用途 | 构建命令 | 内容仓库中的来源 | 站点输出目录 |
+| --- | --- | --- | --- |
+| 本地演练 | `npm run locals` | 工作区的 `locals/` | `.workspace/locals/dist/` |
+| 正式构建 | `npm run build` | 当前提交（`HEAD`）的 `products/` | `dist/` |
+
+本地演练直接读取磁盘上的 `locals/`，无需暂存或提交。新增、修改和删除都会生效，Git 忽略的未跟踪文件除外。暂存后又修改的文件以磁盘内容为准。演练不会修改暂存区或发布记录。
+
+修改 `locals/` 后重新运行 `npm run locals`。预检和预览直接使用已有产物。
 
 ## 准备正式内容
 
-两个 Git 仓库需并排放置。只给 `code/` 配置 GitHub 远程备份，无需连接 Workers Builds。内容仓库保留在本地，使用普通 Git 并单独备份。
+为产品 `game-a` 准备独立密钥。在 `content/products/` 下为每个包和平台组合建一个目录，放置 `package.toml` 和按版本组织的文件。
 
 ```text
-code/
-content/
-  products/
-    game-a/
-      base-windows/
-        package.toml
-        versions/
-          1.0.0/game.pck
-          1.1.0-beta.1/game.pck
+content/products/game-a/base-windows/
+├── package.toml
+└── versions/
+    ├── 0.9.0/game.pck
+    ├── 1.1.0/game.pck
+    └── 1.2.0-beta.1/game.pck
 ```
+
+产品 ID 取自目录名 `game-a`。`base-windows` 用于组织源文件，公开的包名和平台由 `package.toml` 指定。
 
 ```toml
 schema_version = 1
 package = "base"
 platform = "windows-x64"
-current = "1.0.0"
-exclude_versions = []
+current = "1.1.0"
+exclude_versions = ["0.9.0"]
 ```
 
-[原始清单 Schema](schema/package.schema.json) 在扫描文件前执行。产品名取自 `game-a`。包和平台组合在同一产品下必须唯一，平台默认 `any`。版本目录按 SemVer 2.0.0 命名，默认全部公开。通过完整版本号黑名单排除已有目录。发布时需明确指定一个有效的 `current`，它可以是任一稳定版或非稳定版。文件字节直接来自内容仓库的 HEAD，未提交修改会被忽略。
+上例会发布 `1.1.0` 和 `1.2.0-beta.1`，默认版本为 `1.1.0`。`0.9.0` 保留在仓库中，索引不列出该版本。
 
-为每款正式产品准备一对已有的 P-521 密钥。默认读取用户主目录下的下列文件，也可将环境变量 `VTL_KEYS_DIR` 指向包含各产品子目录的密钥根目录。
+构建器按 [JSON Schema](schema/package.schema.json) 校验 TOML，拒绝未知字段。
 
-```text
-.vtl-content-server/keys/
-  game-a/
-    private.pem
-    public.pem
-```
+| 字段 | 要求 | 含义 |
+| --- | --- | --- |
+| `schema_version` | 必填 | 固定为整数 `1` |
+| `package` | 必填 | 包 ID，在同一产品下与 `platform` 组成唯一标识 |
+| `platform` | 默认 `"any"` | 平台 ID |
+| `current` | 必填 | 默认版本的完整版本号，必须有对应目录且未被排除 |
+| `exclude_versions` | 默认 `[]` | 从索引中排除的完整版本号，每项必须有对应目录且不能重复 |
 
-使用 Node.js `generateKeyPairSync('ec', ...)` 生成的 `secp521r1` 密钥，私钥为未加密的 PKCS#8 PEM，公钥为 SPKI PEM。密钥留在两个仓库之外。使用 Windows ACL 限制私钥读取权限，另行安全备份。验证需要所有在线产品的公钥。首次构建、产品索引变更或旧签名无法复用时还需要相应私钥。
+产品名和包名支持 Unicode，保留原文和大小写。名称不能为空或只包含空白字符。
 
-## 构建与发布
+- 产品名必须是合法的单层目录名，例如 `RokuRoku 测试版`。内容目录、密钥目录和索引中的产品名应完全一致。避免使用操作系统保留名和非法字符。同一次构建中的产品目录不能仅有大小写差异。
+- 包名由 `package` 指定，例如 `"语音包 / 日本語"`。包名不参与下载路径的拼接。同一产品、同一平台下的包名按原文区分大小写。
+- 平台 ID 只允许小写英文字母、数字、`-` 和 `_`，首字符必须是字母或数字。
 
-先在内容仓库确认并提交变更，再回到代码仓库。
+版本目录名遵循 SemVer 2.0.0，每个目录至少包含一个已提交的普通文件。
+
+## 正式构建与发布
+
+### 提交内容并在本地检查
+
+`npm run build` 和 `npm run deploy` 都要求 `content/products/` 没有未提交的更改。已暂存的更改、未暂存的修改或删除，以及未被 Git 忽略的新文件都会阻止构建。`products/` 以外的更改（如 `locals/` 和仓库根目录的 `README.md`）不影响正式构建和发布。
+
+在 `code/` 下用 `git -C ../content` 检查和提交正式内容。提交前核对暂存区，确认只包含预期的变更。
 
 ```powershell
-git -C ../content status
-git -C ../content add products
-git -C ../content commit -m "Publish game-a 1.0.0"
-npm run build
-npm run verify
-npx wrangler deploy --dry-run
-npm run dev
+git -C ../content status --short -- products/
+git -C ../content add -- products/game-a
+git -C ../content diff --cached --stat
+git -C ../content commit -m "Prepare game-a 1.1.0"
+npm run build                  # 生成并校验 dist/
+npm run verify                 # 独立复验现有 dist/
+npx wrangler deploy --dry-run  # 预检正式部署包，不上传
+npm run dev                    # 本地预览 dist/，按 Ctrl+C 停止
 ```
 
-正式构建只读取 `products/`。没有正式产品时会拒绝生成空站点。构建器先在 `.workspace/staging/` 验证候选内容，再替换 `dist/`。请勿直接编辑生成目录，分块可能与本地缓存共用硬链接。可用 `npm run gc` 清理上次成功构建不再引用的缓存分块。
+正式构建包含 `products/` 下的所有产品。没有已提交的正式产品时，构建器会拒绝生成空站点。构建器在 `.workspace/staging/` 中校验签名、清单、分块和完整文件，通过后再替换 `dist/`。请勿编辑生成的文件，分块可能与缓存共用硬链接。
 
-正式发布前核对 `wrangler.jsonc` 中的 Worker 名称、目标账号和站点内容。以下命令会更新真实站点。
+按 [Workers Free 限制](https://developers.cloudflare.com/workers/platform/limits/#static-assets)，每个 Worker 版本最多包含 20,000 个静态资源，单个资源最大 25 MiB。构建器按产品索引、版本清单和去重后的分块计数，排除配置文件 `_headers`。
+
+### 发布到 Cloudflare
+
+核对 [wrangler.jsonc](wrangler.jsonc) 中的 Worker 名称，通过 `npx wrangler whoami` 确认目标账号。**`npm run deploy` 会重新读取内容仓库的 `HEAD` 并更新线上站点。** 若预检后又提交了内容，请重新检查。
 
 ```powershell
 npx wrangler login
@@ -76,30 +152,147 @@ npx wrangler whoami
 npm run deploy
 ```
 
-始终使用发布命令维护版本记录。手工单独执行 Wrangler 上传会跳过本地防替换检查与记账。每次发布包含所有产品和仍然引用的资源，Wrangler 负责复用远端已有文件。发布后按已验证签名索引的精确字节、清单哈希和样本分块哈希抽查线上资源，检查缓存头，并对传播延迟重试。单次部署期间可能短暂出现新旧版本不一致。
-
-Workers Free 每个版本最多 20,000 个静态资源，每个资源最大 25 MiB。构建器统计去重后的实际数量，排除仅用于配置的 `_headers`。平台规则见 [Workers 限制](https://developers.cloudflare.com/workers/platform/limits/) 和 [静态资源部署](https://developers.cloudflare.com/workers/static-assets/direct-upload/)。
+发布命令会检查已发布版本是否被修改，记录待发布内容，再调用 Wrangler 上传。直接执行 `wrangler deploy` 会跳过这些保护。Wrangler 返回部署版本 ID 后，脚本先记录发布成功，再比对线上各产品索引的原始字节，抽查清单、分块和缓存头。部署传播期间检查会自动重试。
 
 ## 公开格式
 
-- `/products/{product}/index.json` 是 Flattened JWS JSON。受保护头固定使用 ES512，kid 是 SPKI DER 的 SHA-512。签名覆盖 Base64URL 编码的 protected 与 payload，以点连接，使用 132 字节 IEEE P1363 签名。索引采用 `max-age=0, must-revalidate`。
-- 载荷包含 `schema_version`、`product` 和 `packages`。每个包包含 `package`、`platform`、`current` 和 `versions`。后者有 `stable` 与 `unstable` 两个数组，元素为 `version` 和 `manifest_sha512`。
-- 稳定版必须是纯 X.Y.Z。根据项目约定，`1.0.0+build.7` 与 `1.0.0-beta.1` 都属于非稳定版。每组按 SemVer 优先级降序排列，同优先级按完整版本字符串升序排列。构建元数据参与身份判断。
-- `/manifests/{前两位}/{SHA512}.json` 是独立版本清单，包含产品、包、平台、版本及按相对路径排序的文件。每个文件保存 path、size、sha512 及按原顺序排列的 chunks，每块保存 sha512 和 size。空文件的 chunks 为空数组。
-- `/objects/{前两位}/{SHA512}.bin` 是未压缩原始分块。逐文件使用 FastCDC v2020，最小、目标平均、最大为 1、4、16 MiB，Level 1，seed 0。所有哈希均为 128 位小写十六进制。清单与分块可缓存一年，支持跨产品去重。
-- 所有发布内容均公开。签名保证来源和完整性，不提供保密性或防回放。公钥需独立保存和分发。
+从产品 ID 开始，按**产品索引 → 版本清单 → 文件分块**的顺序读取。所有 SHA-512 值都用 128 个小写十六进制字符表示。
 
-## 版本回退与异常恢复
+| 请求路径 | 路径参数来源 | 缓存策略 |
+| --- | --- | --- |
+| `/products/{product}/index.json` | 产品 ID，例如 `demo` | `public, max-age=0, must-revalidate` |
+| `/manifests/{manifest_sha512}.json` | 索引中所选版本的 `manifest_sha512` | `public, max-age=31536000, immutable` |
+| `/objects/{sha512}.bin` | 清单中每个 `chunks[]` 元素的 `sha512` | `public, max-age=31536000, immutable` |
 
-正式版本身份为产品、内容包、平台和完整版本号。一旦发布，删除目录或将版本拉黑也不能用同一个版本号替换内容。修改文件请增加版本目录。回退时将 `current` 改为已有版本并提交后重新发布。
+### 1. 获取并验证产品索引
 
-内容仓库在 `refs/vtl/releases` 维护发布历史，在 `refs/vtl/pending` 记录正在提交的候选版本。请备份完整的内容仓库，包括两个自定义引用。普通工作分支回退不会回退发布记录。丢失发布历史将影响版本保护。
+构造请求 URL 时，只对 `{product}` 这个路径段做一次 UTF-8 百分号编码。例如，产品名 `星际 Demo#1` 对应以下请求路径。
 
-- 若 Wrangler 返回失败或意外中断，先执行 `npm run recover` 查看候选标识和远端历史。恢复期间不要更改 `dist/`。
-- 已上线时执行 `npm run recover -- https://<worker>.<account>.workers.dev`，要求历史包含本次发布标识且线上抽查通过。
-- 只有核实该候选从未上线时才执行 `npm run recover -- --discard <完整候选提交ID>`。这会清除待确认引用，允许重新发布。
-- 已记录成功后若线上抽查仍失败，应检查目标版本和传播状态。已确认的版本继续受不可变约束。
-- 恢复缓存损坏时，保留原始 Git 仓库、密钥和发布记录。在没有待确认部署的前提下，将本地缓存目录与 dist 移到单独位置并重新构建。
+```text
+/products/%E6%98%9F%E9%99%85%20Demo%231/index.json
+```
+
+磁盘目录名、密钥目录名和 JSON 中的 `product` 都使用原文 `星际 Demo#1`。验签后用原文比对产品名。
+
+`GET /products/demo/index.json` 返回 [Flattened JWS](https://www.rfc-editor.org/rfc/rfc7515#section-7.2.2)。三个字段都是无 `=` 填充的 Base64URL 字符串。以下两个示例用尖括号标出占位值。
+
+```json
+{
+  "protected": "<编码后的受保护头>",
+  "payload": "<编码后的产品索引>",
+  "signature": "<编码后的签名>"
+}
+```
+
+解码 `protected` 后得到以下 JSON。
+
+```json
+{
+  "alg": "ES512",
+  "kid": "<产品公钥的 SPKI DER 字节的 SHA-512>"
+}
+```
+
+1. 确认 `alg` 为 `ES512`。将预先信任的产品公钥导出为 SPKI DER，计算其 SHA-512 并与 `kid` 比对。直接对 PEM 文本求哈希会得到不同的值。
+2. 将响应中的两个**原始编码字符串**按 `protected + "." + payload` 拼接，取 ASCII 字节作为验签输入。不要重新序列化 JSON。
+3. 解码 `signature`，用产品公钥按 [ES512](https://www.rfc-editor.org/rfc/rfc7518#section-3.4) 验签。签名为 132 字节的 IEEE P1363 格式，依次为各占 66 字节的 `R` 和 `S`。
+
+### 2. 从索引中选择版本
+
+验签通过后解码 `payload`。下面节选了 `demo` 的版本列表，保留了完整的清单哈希。
+
+```json
+{
+  "schema_version": 1,
+  "product": "demo",
+  "packages": [
+    {
+      "package": "base",
+      "platform": "any",
+      "current": "1.1.0",
+      "versions": {
+        "stable": [
+          {
+            "version": "1.1.0",
+            "manifest_sha512": "714f14640b4bfa205d9667dd253e99503ca7a70cdbf9cf5934ec35fe23f081d1654879686213137cd60319e9ecbb410fa40fd2858d68d35079254494ea01fe24"
+          }
+        ],
+        "unstable": [
+          {
+            "version": "1.2.0+build.7",
+            "manifest_sha512": "8f71d6812cf5bd6e0e6d3bbb884a01629a47454f40d69f683df303b6cff843400ac7ae3d0d8803d4256b26e62b3e2fcf422f4e2419edccb771544f034f0d180e"
+          },
+          {
+            "version": "1.2.0-beta.1",
+            "manifest_sha512": "519bb717b72cbcbc65090733d941af105168b58da7476c2295ae053369fca861f3f8effe3a70f251b9d4b88bbcd31834a3e12dc15e2cd82bbc923e5ee914c64f"
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+确认 `schema_version` 为 `1`，`product` 与请求的产品 ID 一致。按 `package` 和 `platform` 找到目标包，再在两个数组中查找 `version` 与 `current` 完全相同的条目。上例中，`base` 在 `any` 平台的默认版本是 `1.1.0`。
+
+- `stable` 只收录纯 `X.Y.Z`。带预发布标识或构建元数据的版本都在 `unstable` 中。没有对应版本时，该组为空数组。
+- 各组按 SemVer 优先级降序排列，同优先级按完整版本字符串升序排列。匹配时保留 `+` 后的构建元数据。
+- `current` 由发布者指定，可以指向任一组。不要用数组首项推断默认版本。
+
+### 3. 下载并校验版本清单
+
+用所选条目的 `manifest_sha512` 请求 `/manifests/{manifest_sha512}.json`。**先对响应正文的原始字节计算 SHA-512，与索引中的值比对，再解析 JSON。** 清单是普通 JSON，以下缩进仅用于展示。
+
+```json
+{
+  "schema_version": 1,
+  "product": "demo",
+  "package": "base",
+  "platform": "any",
+  "version": "1.1.0",
+  "files": [
+    {
+      "path": "hello.txt",
+      "size": 30,
+      "sha512": "9b6fb4d40d1a3ce4bd0a09d1b2b009b3af394b6dbca900b193d660fe69d89a862ff5dbf0c120fe8a6e4aedd328edbab03fd1612e1590ead749ec95e231ed3860",
+      "chunks": [
+        {
+          "sha512": "9b6fb4d40d1a3ce4bd0a09d1b2b009b3af394b6dbca900b193d660fe69d89a862ff5dbf0c120fe8a6e4aedd328edbab03fd1612e1590ead749ec95e231ed3860",
+          "size": 30
+        }
+      ]
+    }
+  ]
+}
+```
+
+检查 `schema_version` 为 `1`，`product`、`package`、`platform`、`version` 与索引中所选内容一致。`files` 至少有一项，按相对版本目录的路径排序，路径分隔符为 `/`。所有 `size` 的单位都是字节。
+
+### 4. 按顺序还原文件
+
+1. 对每个 `chunks[]` 元素，请求 `/objects/{sha512}.bin`，校验返回的原始分块与该项的 `size` 和 `sha512` 是否相符。
+2. 按 `chunks` 的数组顺序拼接字节，再用文件级的 `size` 和 `sha512` 校验完整文件。空文件的 `size` 为 `0`，`chunks` 为 `[]`，无需下载分块。
+
+上例的 `hello.txt` 只有一个分块，因此文件和分块的哈希相同。构建器对每个文件独立使用 FastCDC v2020，最小、目标平均和最大块长分别为 1、4、16 MiB（Level 1，seed 0），末块可以小于 1 MiB。
+
+## 版本回退与发布恢复
+
+同一产品、包和平台下，已发布的完整版本号始终对应同一份清单。即使删除目录或排除版本，也不能用原版本号发布不同内容。更新文件时请新增版本目录。回退时将 `current` 改为已有且未排除的版本，提交后重新发布。
+
+若上传中断或构建提示 `pending deployment`，请保留 `dist/`，执行 `npm run recover` 查看候选提交 ID 和远端部署历史。根据结果选择操作。
+
+| 状态 | 操作 |
+| --- | --- |
+| 远端历史包含 `vtl-<候选提交 ID>`，且该版本在线 | 执行 `npm run recover -- https://<worker>.<account>.workers.dev`，本地验证和线上抽查通过后补记发布记录 |
+| 已确认该候选从未上线 | 执行 `npm run recover -- --discard <完整候选提交ID>` 清除待确认记录，再重新发布 |
+| 尚不能确认是否上线 | 保留待确认记录，核对 Cloudflare 的部署历史和当前在线版本 |
+
+如果日志已显示 `Release recorded`，随后线上抽查失败，发布记录已经生效。请检查部署目标和传播状态，已确认的版本仍受保护。
+
+## 备份与缓存
+
+- 代码仓库可以推送到 GitHub 备份。请另行备份密钥和完整的内容仓库，保留 `.git/` 中的发布历史 `refs/vtl/releases` 和可能存在的待确认记录 `refs/vtl/pending`。仅备份工作分支会遗漏版本保护所需的记录。
+- `npm run gc` 清理正式构建缓存中上次构建不再引用的分块。缓存损坏时，先确认没有待确认部署，停止预览，将 `.workspace/cache.json`、`.workspace/objects/` 和 `dist/` 移至备份位置后重新构建。
 
 ## 测试
 

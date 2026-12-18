@@ -2,7 +2,7 @@ use crate::{
     chunk::MAX,
     manifest::*,
     signing::{Jws, ProductKey},
-    source::{check_id, check_path},
+    source::{check_package, check_path, check_platform, check_product},
 };
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha512};
@@ -58,7 +58,7 @@ pub fn site(root: &Path, keys: &Path) -> Result<()> {
     );
     let count = assets.len();
     let mut referenced = HashSet::new();
-    let mut products = 0;
+    let mut products = HashSet::new();
     let mut total = 0;
     let mut objects = 0;
     for path in assets.iter().filter(|s| s.starts_with("products/")) {
@@ -67,7 +67,11 @@ pub fn site(root: &Path, keys: &Path) -> Result<()> {
             .unwrap()
             .strip_suffix("/index.json")
             .context("bad index path")?;
-        check_id(product)?;
+        check_product(product)?;
+        ensure!(
+            products.insert(product.to_lowercase()),
+            "product directory case collision: {product}"
+        );
         let jws: Jws = serde_json::from_slice(&fs::read(root.join(path))?)?;
         let key = ProductKey::load(&keys.join(product))?;
         let index: Index = serde_json::from_slice(&key.verify(&jws)?)?;
@@ -75,12 +79,11 @@ pub fn site(root: &Path, keys: &Path) -> Result<()> {
             index.product == product && index.schema_version == 1 && !index.packages.is_empty(),
             "invalid index: {path}"
         );
-        products += 1;
         referenced.insert(path.clone());
         let mut seen = HashSet::new();
         for pkg in index.packages {
-            check_id(&pkg.package)?;
-            check_id(&pkg.platform)?;
+            check_package(&pkg.package)?;
+            check_platform(&pkg.platform)?;
             let variant = Variant {
                 product: product.into(),
                 package: pkg.package,
@@ -150,13 +153,14 @@ pub fn site(root: &Path, keys: &Path) -> Result<()> {
             }
         }
     }
-    ensure!(products > 0, "no product index");
+    ensure!(!products.is_empty(), "no product index");
     ensure!(
         assets.iter().all(|p| referenced.contains(p)) && referenced.len() == count,
         "unreferenced or missing assets"
     );
     println!(
-        "Verified {products} product(s), {objects} unique chunks, {count}/{COUNT_LIMIT} assets, {total} source bytes, {bytes} deployed bytes."
+        "Verified {} product(s), {objects} unique chunks, {count}/{COUNT_LIMIT} assets, {total} source bytes, {bytes} deployed bytes.",
+        products.len()
     );
     Ok(())
 }

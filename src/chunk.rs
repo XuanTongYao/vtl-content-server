@@ -25,23 +25,32 @@ pub struct Cache<'a> {
 }
 
 impl<'a> Cache<'a> {
-    pub fn load(root: &'a Path) -> Result<Self> {
-        let file = root.join("cache.json");
-        let files = if file.exists() {
-            serde_json::from_slice(&fs::read(file)?)?
-        } else {
-            BTreeMap::new()
-        };
-        Ok(Self {
+    pub fn new(root: &'a Path) -> Self {
+        Self {
             root,
-            files,
+            files: BTreeMap::new(),
             active: HashSet::new(),
             linked: BTreeSet::new(),
-        })
+        }
     }
 
-    pub fn materialize(&mut self, oid: &str, blobs: &mut Blobs, stage: &Path) -> Result<Content> {
-        let key = format!("fastcdc-v2020:{MIN}:{AVG}:{MAX}:level1:0:{oid}");
+    pub fn load(root: &'a Path) -> Result<Self> {
+        let mut cache = Self::new(root);
+        let file = root.join("cache.json");
+        if file.exists() {
+            cache.files = serde_json::from_slice(&fs::read(file)?)?;
+        }
+        Ok(cache)
+    }
+
+    pub fn materialize(&mut self, id: &str, blobs: &mut Blobs, stage: &Path) -> Result<Content> {
+        // A working-tree path can change between builds. Only Git IDs identify immutable bytes.
+        if matches!(blobs, Blobs::Worktree) {
+            let data = blobs.read(id, |reader, size| split(reader, size, self.root))?;
+            self.link_chunks(&data, stage)?;
+            return Ok(data);
+        }
+        let key = format!("fastcdc-v2020:{MIN}:{AVG}:{MAX}:level1:0:{id}");
         let first = self.active.insert(key.clone());
         if first
             && !self.files.get(&key).is_some_and(|data| {
@@ -51,24 +60,29 @@ impl<'a> Cache<'a> {
                     })
             })
         {
-            let data = blobs.read(oid, |reader, size| split(reader, size, self.root))?;
+            let data = blobs.read(id, |reader, size| split(reader, size, self.root))?;
             self.files.insert(key.clone(), data);
         }
-        let data = &self.files[&key];
+        let data = self.files[&key].clone();
         if first {
-            for chunk in &data.chunks {
-                if self.linked.insert(chunk.sha512.clone()) {
-                    let path = object_path(&chunk.sha512);
-                    let from = self.root.join(&path);
-                    let to = stage.join(path);
-                    fs::create_dir_all(to.parent().unwrap())?;
-                    if fs::hard_link(&from, &to).is_err() {
-                        fs::copy(from, to)?;
-                    }
+            self.link_chunks(&data, stage)?;
+        }
+        Ok(data)
+    }
+
+    fn link_chunks(&mut self, data: &Content, stage: &Path) -> Result<()> {
+        for chunk in &data.chunks {
+            if self.linked.insert(chunk.sha512.clone()) {
+                let path = object_path(&chunk.sha512);
+                let from = self.root.join(&path);
+                let to = stage.join(path);
+                fs::create_dir_all(to.parent().unwrap())?;
+                if fs::hard_link(&from, &to).is_err() {
+                    fs::copy(from, to)?;
                 }
             }
         }
-        Ok(data.clone())
+        Ok(())
     }
 
     pub fn save(mut self) -> Result<BTreeSet<String>> {
@@ -88,23 +102,16 @@ impl<'a> Cache<'a> {
         let directory = self.root.join("objects");
         let mut removed = 0;
         if directory.exists() {
-            for dir in fs::read_dir(directory)? {
-                let dir = dir?;
-                if !dir.file_type()?.is_dir() {
-                    continue;
-                }
-                for file in fs::read_dir(dir.path())? {
-                    let file = file?;
-                    let name = file.file_name();
-                    if file.file_type()?.is_file()
-                        && let Some(sha) = name.to_str().and_then(|s| s.strip_suffix(".bin"))
-                        && valid_hash(sha)
-                        && !keep.contains(sha)
-                        && file.path() == self.root.join(object_path(sha))
-                    {
-                        fs::remove_file(file.path())?;
-                        removed += 1;
-                    }
+            for file in fs::read_dir(directory)? {
+                let file = file?;
+                let name = file.file_name();
+                if file.file_type()?.is_file()
+                    && let Some(sha) = name.to_str().and_then(|s| s.strip_suffix(".bin"))
+                    && valid_hash(sha)
+                    && !keep.contains(sha)
+                {
+                    fs::remove_file(file.path())?;
+                    removed += 1;
                 }
             }
         }

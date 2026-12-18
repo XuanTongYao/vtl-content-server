@@ -4,13 +4,17 @@ use semver::Version;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashSet},
-    io::{BufRead, BufReader, Read, Write},
+    fs,
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    path::Path,
     process::{Child, ChildStdout, Command, Stdio},
 };
 
+const CONTENT: &str = "../content";
+
 pub fn git_cmd() -> Command {
     let mut cmd = Command::new("git");
-    cmd.args(["--no-optional-locks", "-C", "../content"]);
+    cmd.args(["--no-optional-locks", "-C", CONTENT]);
     cmd
 }
 
@@ -34,41 +38,67 @@ pub fn git(args: &[&str], input: &[u8]) -> Result<String> {
         .to_owned())
 }
 
-// One batch process for all blobs. Bound every consumer to this object's size.
-pub struct Blobs {
-    process: Child,
-    stream: BufReader<ChildStdout>,
+pub enum Blobs {
+    Worktree,
+    Git {
+        head: String,
+        process: Child,
+        stream: BufReader<ChildStdout>,
+    },
 }
 
 impl Blobs {
-    pub fn open() -> Result<Self> {
+    pub fn products() -> Result<Self> {
+        let changes = git(
+            &["status", "--porcelain", "-unormal", "--", "products"],
+            &[],
+        )?;
+        ensure!(
+            changes.is_empty(),
+            "uncommitted changes under products/; commit or move them before building:\n{changes}"
+        );
+        let head = git(&["rev-parse", "--verify", "HEAD"], &[])
+            .context("commit the content repository first")?;
+        // Share one cat-file process across the whole committed snapshot.
         let mut process = git_cmd()
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
         let stream = BufReader::with_capacity(128 * 1024, process.stdout.take().unwrap());
-        Ok(Self { process, stream })
+        Ok(Self::Git {
+            head,
+            process,
+            stream,
+        })
     }
 
     pub fn read<T>(
         &mut self,
-        oid: &str,
+        id: &str,
         consume: impl FnOnce(&mut dyn Read, u64) -> Result<T>,
     ) -> Result<T> {
-        writeln!(self.process.stdin.as_mut().unwrap(), "{oid}")?;
+        let Self::Git {
+            process, stream, ..
+        } = self
+        else {
+            let mut file = fs::File::open(Path::new(CONTENT).join(id))?;
+            let size = file.metadata()?.len();
+            return consume(&mut file, size);
+        };
+        writeln!(process.stdin.as_mut().unwrap(), "{id}")?;
         let mut line = String::new();
-        self.stream.read_line(&mut line)?;
+        stream.read_line(&mut line)?;
         let size: u64 = line
             .trim_end()
-            .strip_prefix(&format!("{oid} blob "))
+            .strip_prefix(&format!("{id} blob "))
             .context("missing Git blob")?
             .parse()?;
-        let mut reader = (&mut self.stream).take(size);
+        let mut reader = (&mut *stream).take(size);
         let result = consume(&mut reader, size)?;
-        ensure!(reader.limit() == 0, "short Git read for {oid}");
+        ensure!(reader.limit() == 0, "short Git read for {id}");
         let mut end = [0];
-        self.stream.read_exact(&mut end)?;
+        stream.read_exact(&mut end)?;
         ensure!(end == *b"\n", "invalid git cat-file delimiter");
         Ok(result)
     }
@@ -76,20 +106,35 @@ impl Blobs {
 
 impl Drop for Blobs {
     fn drop(&mut self) {
-        drop(self.process.stdin.take());
-        // The child may be blocked writing a blob after a failed consumer.
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        if let Self::Git { process, .. } = self {
+            drop(process.stdin.take());
+            // The child may be blocked writing a blob after a failed consumer.
+            let _ = process.kill();
+            let _ = process.wait();
+        }
     }
 }
 
-pub fn check_id(id: &str) -> Result<()> {
+pub fn check_product(product: &str) -> Result<()> {
+    ensure!(
+        !product.trim().is_empty() && !product.contains('/'),
+        "invalid product directory {product:?}"
+    );
+    check_path(product)
+}
+
+pub fn check_package(package: &str) -> Result<()> {
+    ensure!(!package.trim().is_empty(), "empty or blank package name");
+    Ok(())
+}
+
+pub fn check_platform(id: &str) -> Result<()> {
     ensure!(
         id.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
             && id
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')),
-        "invalid identifier {id:?}"
+        "invalid platform identifier {id:?}"
     );
     Ok(())
 }
@@ -136,25 +181,80 @@ pub struct Input {
     pub versions: Vec<(Version, BTreeMap<String, String>)>,
 }
 
-pub fn snapshot(root: &str, blobs: &mut Blobs) -> Result<(String, BTreeMap<Variant, Input>)> {
-    let head = git(&["rev-parse", "--verify", "HEAD"], &[])
-        .context("commit the content repository first")?;
-    if !git(&["status", "--porcelain", "--untracked-files=normal"], &[])?.is_empty() {
-        eprintln!("Warning: ignoring uncommitted content. Building HEAD {head}");
+// Tracked paths can be absent on disk. Never follow links to files outside locals/.
+fn local_file<'a>(path: &'a str, dirs: &mut HashSet<&'a str>) -> Result<bool> {
+    let root = Path::new(CONTENT);
+    for (end, _) in path.match_indices('/') {
+        let dir = &path[..end];
+        if dirs.contains(dir) {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(root.join(dir)) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if meta.is_file() {
+            return Ok(false); // A file replaced a tracked directory.
+        }
+        ensure!(meta.is_dir(), "unsupported local directory {dir}");
+        dirs.insert(dir);
     }
-    let tree = git(
-        &["ls-tree", "-r", "-z", "--full-tree", &head, "--", root],
-        &[],
-    )?;
+    let full = root.join(path);
+    match fs::symlink_metadata(&full) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(meta) if meta.is_dir() && !full.join(".git").try_exists()? => Ok(false),
+        Ok(_) => bail!("unsupported local entry {path}"),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn snapshot(blobs: &mut Blobs) -> Result<BTreeMap<Variant, Input>> {
+    let (root, tree) = match blobs {
+        Blobs::Git { head, .. } => (
+            "products",
+            git(
+                &["ls-tree", "-r", "-z", "--full-tree", head, "--", "products"],
+                &[],
+            )?,
+        ),
+        Blobs::Worktree => (
+            "locals",
+            git(
+                &[
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "--deduplicate",
+                    "--",
+                    "locals",
+                ],
+                &[],
+            )?,
+        ),
+    };
     let mut folders = BTreeMap::<(&str, &str), Folder>::new();
     let mut names = BTreeMap::new();
+    let mut dirs = HashSet::new();
     for entry in tree.split_terminator('\0') {
-        let (prefix, path) = entry.split_once('\t').context("malformed Git listing")?;
-        ensure!(
-            prefix.starts_with("100644 blob ") || prefix.starts_with("100755 blob "),
-            "unsupported Git entry {path}"
-        );
+        let (id, path) = match blobs {
+            Blobs::Git { .. } => {
+                let (prefix, path) = entry.split_once('\t').context("malformed Git listing")?;
+                let oid = prefix
+                    .strip_prefix("100644 blob ")
+                    .or_else(|| prefix.strip_prefix("100755 blob "))
+                    .with_context(|| format!("unsupported Git entry {path}"))?;
+                (oid, path)
+            }
+            Blobs::Worktree => (entry, entry),
+        };
         check_path(path)?;
+        if matches!(blobs, Blobs::Worktree) && !local_file(path, &mut dirs)? {
+            continue;
+        }
         let mut name = path;
         loop {
             match names.insert(name.to_lowercase(), name) {
@@ -171,7 +271,6 @@ pub fn snapshot(root: &str, blobs: &mut Blobs) -> Result<(String, BTreeMap<Varia
                 }
             }
         }
-        let oid = prefix.split_whitespace().last().unwrap().to_owned();
         let mut parts = path.splitn(4, '/');
         let (Some(base), Some(product), Some(unit), Some(tail)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -179,10 +278,9 @@ pub fn snapshot(root: &str, blobs: &mut Blobs) -> Result<(String, BTreeMap<Varia
             bail!("unexpected content path: {path}")
         };
         ensure!(base == root, "wrong root");
-        check_id(product)?;
         let folder = folders.entry((product, unit)).or_default();
         if tail == "package.toml" {
-            folder.config = Some(oid);
+            folder.config = Some(id.to_owned());
         } else if let Some((v, file)) = tail
             .strip_prefix("versions/")
             .and_then(|s| s.split_once('/'))
@@ -191,23 +289,28 @@ pub fn snapshot(root: &str, blobs: &mut Blobs) -> Result<(String, BTreeMap<Varia
                 .files
                 .entry(v.into())
                 .or_default()
-                .insert(file.into(), oid);
+                .insert(file.into(), id.to_owned());
         } else {
             bail!("unexpected content path: {path}")
         }
     }
-    ensure!(
-        !folders.is_empty(),
-        "no committed packages under {root}/; refusing an empty deployment"
-    );
+    if folders.is_empty() {
+        match blobs {
+            Blobs::Worktree => bail!("no packages under locals/"),
+            Blobs::Git { .. } => {
+                bail!("no committed packages under products/; refusing an empty deployment")
+            }
+        }
+    }
     let schema = serde_json::from_str(include_str!("../schema/package.schema.json"))?;
     let validator = jsonschema::draft202012::new(&schema)?;
     let mut inputs = BTreeMap::new();
     for ((product, unit), folder) in folders {
+        check_product(product)?;
         let path = format!("{root}/{product}/{unit}/package.toml");
-        let oid = folder.config.with_context(|| format!("missing {path}"))?;
+        let id = folder.config.with_context(|| format!("missing {path}"))?;
         let cfg: Config = blobs
-            .read(&oid, |reader, _| {
+            .read(&id, |reader, _| {
                 let mut raw = String::new();
                 reader.read_to_string(&mut raw)?;
                 let value: serde_json::Value = toml::from_str(&raw)?;
@@ -217,6 +320,7 @@ pub fn snapshot(root: &str, blobs: &mut Blobs) -> Result<(String, BTreeMap<Varia
                 Ok(serde_json::from_value(value)?)
             })
             .with_context(|| path.clone())?;
+        check_package(&cfg.package).with_context(|| path.clone())?;
         Version::parse(&cfg.current).with_context(|| path.clone())?;
         let excluded: HashSet<_> = cfg.exclude_versions.iter().collect();
         for v in &cfg.exclude_versions {
@@ -260,5 +364,22 @@ pub fn snapshot(root: &str, blobs: &mut Blobs) -> Result<(String, BTreeMap<Varia
             "{path}: duplicate product/package/platform"
         );
     }
-    Ok((head, inputs))
+    Ok(inputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn product_names_are_single_safe_directory_names() {
+        for name in ["RokuRoku", "星际 Demo#1", "🎮", "50%+"] {
+            check_product(name).unwrap();
+        }
+        for name in [
+            "", " ", "\u{3000}", ".", "..", ".git", "a/b", "a\\b", "CON", "x:",
+        ] {
+            assert!(check_product(name).is_err(), "{name:?}");
+        }
+    }
 }

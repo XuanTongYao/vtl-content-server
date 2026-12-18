@@ -1,8 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { generateKeyPairSync } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { checkSite } from './check.mjs';
 
 const [operation, option, argument] = process.argv.slice(2);
@@ -15,29 +13,6 @@ const git = (...args) => execFileSync('git', ['-C', '../content', ...args], {
   encoding: 'utf8', maxBuffer: 128 * 1024 * 1024
 }).trim();
 
-function demo() {
-  const dir = mkdtempSync(join(tmpdir(), 'vtl-demo-'));
-  try {
-    for (const product of git('ls-tree', '-d', '--name-only', 'HEAD:examples').split('\n')) {
-      if (!/^[a-z0-9][a-z0-9_-]*$/.test(product)) throw Error('Invalid demo product');
-      const keys = join(dir, product);
-      mkdirSync(keys);
-      const { publicKey, privateKey } = generateKeyPairSync('ec', {
-        namedCurve: 'secp521r1',
-        publicKeyEncoding: { type: 'spki', format: 'pem' },
-        privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
-      });
-      writeFileSync(join(keys, 'private.pem'), privateKey, { mode: 0o600, flag: 'wx' });
-      writeFileSync(join(keys, 'public.pem'), publicKey, { flag: 'wx' });
-    }
-    process.env.VTL_KEYS_DIR = dir;
-    tool('demo');
-    console.log('Verified demo output: .workspace/demo/dist');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
 function candidate() {
   const id = git('rev-parse', '--verify', 'refs/vtl/pending');
   const record = JSON.parse(git('show', id + ':releases.json'));
@@ -47,7 +22,7 @@ function candidate() {
 
 async function deploy() {
   if (process.argv.length !== 3 || process.env.npm_config_dry_run) {
-    throw Error('Deployment does not accept flags. For a local preflight use npm run demo:dry-run or npx wrangler deploy --dry-run.');
+    throw Error('Deployment does not accept flags. For a local preflight use npm run locals:dry-run or npx wrangler deploy --dry-run.');
   }
   tool('prepare');
   const { id, record, previous } = candidate();
@@ -87,8 +62,7 @@ async function recover() {
 }
 
 switch (operation) {
-  case 'demo': demo(); break;
   case 'deploy': await deploy(); break;
   case 'recover': await recover(); break;
-  default: throw Error('Expected demo, deploy or recover');
+  default: throw Error('Expected deploy or recover');
 }

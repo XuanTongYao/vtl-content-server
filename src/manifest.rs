@@ -15,11 +15,11 @@ pub fn valid_hash(s: &str) -> bool {
 }
 
 pub fn manifest_path(sha: &str) -> String {
-    format!("manifests/{}/{sha}.json", &sha[..2])
+    format!("manifests/{sha}.json")
 }
 
 pub fn object_path(sha: &str) -> String {
-    format!("objects/{}/{sha}.bin", &sha[..2])
+    format!("objects/{sha}.bin")
 }
 
 pub fn product_path(product: &str) -> String {

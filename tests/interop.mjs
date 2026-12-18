@@ -13,10 +13,11 @@ test('Node PEM, ES512 signatures in both directions, live checks against a local
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const code = join(root, 'code');
   const content = join(root, 'content');
-  const unit = join(content, 'products', 'demo', 'base');
+  const product = 'RokuRoku 测试 #1+%2F 🎮';
+  const unit = join(content, 'products', product, 'base');
   mkdirSync(code);
   mkdirSync(join(unit, 'versions', '1.0.0'), { recursive: true });
-  const keys = join(root, 'keys', 'demo');
+  const keys = join(root, 'custom-keys', product);
   mkdirSync(keys, { recursive: true });
   const { publicKey, privateKey } = generateKeyPairSync('ec', {
     namedCurve: 'secp521r1',
@@ -33,10 +34,10 @@ test('Node PEM, ES512 signatures in both directions, live checks against a local
   git('add', 'products');
   git('-c', 'user.name=VTL tests', '-c', 'user.email=test@example.invalid', 'commit', '--no-gpg-sign', '-m', 'fixture');
   const tool = (cmd) => execFileSync(join(target, 'debug', 'vtl-content' + (process.platform === 'win32' ? '.exe' : '')), [cmd], {
-    cwd: code, env: { ...process.env, VTL_KEYS_DIR: join(root, 'keys') }
+    cwd: code, env: { ...process.env, VTL_KEYS_DIR: join(root, 'custom-keys') }
   });
   tool('build');
-  const path = join(code, 'dist/products/demo/index.json');
+  const path = join(code, 'dist', 'products', product, 'index.json');
   const jws = JSON.parse(readFileSync(path));
   const header = JSON.parse(Buffer.from(jws.protected, 'base64url'));
   assert.equal(header.alg, 'ES512');
@@ -47,9 +48,10 @@ test('Node PEM, ES512 signatures in both directions, live checks against a local
   jws.signature = sign('sha512', input, { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url');
   writeFileSync(path, JSON.stringify(jws));
   tool('verify');
+  const requests = [];
   const server = createServer((req, res) => {
-    const bytes = readFileSync(join(code, 'dist', req.url));
-    if (req.url.endsWith('.bin')) assert.equal(createHash('sha512').update(data).digest('hex'), req.url.split('/').at(-1).slice(0, -4));
+    requests.push(req.url);
+    const bytes = readFileSync(join(code, 'dist', decodeURIComponent(req.url)));
     res.setHeader('cache-control', req.url.endsWith('index.json') ? 'must-revalidate' : 'immutable');
     res.end(bytes);
   });
@@ -58,7 +60,14 @@ test('Node PEM, ES512 signatures in both directions, live checks against a local
   const cwd = process.cwd();
   try {
     process.chdir(code);
-    await checkSite('http://127.0.0.1:' + server.address().port, { indexes: { demo: jws } }, {});
+    await checkSite('http://127.0.0.1:' + server.address().port, { indexes: { [product]: jws } }, {});
+    const index = JSON.parse(Buffer.from(jws.payload, 'base64url'));
+    assert.equal(index.product, product);
+    assert.deepEqual(requests, [
+      '/products/RokuRoku%20%E6%B5%8B%E8%AF%95%20%231%2B%252F%20%F0%9F%8E%AE/index.json',
+      '/manifests/' + index.packages[0].versions.stable[0].manifest_sha512 + '.json',
+      '/objects/' + createHash('sha512').update(data).digest('hex') + '.bin'
+    ]);
   } finally {
     process.chdir(cwd);
   }
