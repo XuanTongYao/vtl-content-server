@@ -1,0 +1,11 @@
+*.tmp
+*.swp
+*.log
+.DS_Store
+Thumbs.db
+.env*
+.dev.vars*
+private.pem
+*.key
+*.pfx
+*.p12

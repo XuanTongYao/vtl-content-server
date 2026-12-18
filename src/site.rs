@@ -50,6 +50,7 @@ fn write_asset(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 }
 
 fn build(op: &str, keys: &Path) -> Result<()> {
+    source::check_content_location()?;
     let locals = op == "locals";
     let (work, dist) = if locals {
         (

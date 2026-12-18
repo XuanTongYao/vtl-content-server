@@ -2,22 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, createHash, sign, verify } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { checkSite } from '../scripts/check.mjs';
 
-test('Node PEM, ES512 signatures in both directions, live checks against a local snapshot', async t => {
-  const target = resolve(process.env.CARGO_TARGET_DIR || 'target');
+const target = resolve(process.env.CARGO_TARGET_DIR || 'target');
+const binary = join(target, 'debug', 'vtl-content' + (process.platform === 'win32' ? '.exe' : ''));
+const initScript = resolve('scripts/init-content.mjs');
+
+function workspace(t) {
   const root = mkdtempSync(join(target, 'tmp', 'interop-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   const code = join(root, 'code');
-  const content = join(root, 'content');
-  const product = 'RokuRoku 测试 #1+%2F 🎮';
-  const unit = join(content, 'products', product, 'base');
   mkdirSync(code);
-  mkdirSync(join(unit, 'versions', '1.0.0'), { recursive: true });
-  const keys = join(root, 'custom-keys', product);
+  return { root, code };
+}
+
+function createKeys(keys) {
   mkdirSync(keys, { recursive: true });
   const { publicKey, privateKey } = generateKeyPairSync('ec', {
     namedCurve: 'secp521r1',
@@ -26,6 +28,142 @@ test('Node PEM, ES512 signatures in both directions, live checks against a local
   });
   writeFileSync(join(keys, 'private.pem'), privateKey, { mode: 0o600, flag: 'wx' });
   writeFileSync(join(keys, 'public.pem'), publicKey, { flag: 'wx' });
+  return { publicKey, privateKey };
+}
+
+function templateWorkspace(t) {
+  const { root, code } = workspace(t);
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(root, 'gitconfig') };
+  for (const key of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']) {
+    delete env[key];
+  }
+  delete env.VTL_CONTENT_DIR;
+  delete env.VTL_KEYS_DIR;
+  const init = (...args) => execFileSync(process.execPath, [initScript, ...args], { cwd: code, env, stdio: 'pipe' });
+  return { root, code, env, init };
+}
+
+test('explicit initialization honors path priority and refuses to overwrite files', t => {
+  const { root, env, init } = templateWorkspace(t);
+  const custom = join(root, '测试 content');
+  const chosen = join(root, 'chosen');
+  writeFileSync(env.GIT_CONFIG_GLOBAL, '[user]\nname = VTL tests\nemail = test@example.invalid\n');
+  env.VTL_CONTENT_DIR = '../测试 content';
+  init('--if-missing');
+  assert.ok(!existsSync(custom) && !existsSync(join(root, 'content')));
+  mkdirSync(chosen);
+  init(chosen);
+  assert.ok(existsSync(join(chosen, '.git', 'HEAD')) && !existsSync(custom));
+  init();
+  assert.ok(existsSync(join(custom, '.git', 'HEAD')));
+  const author = execFileSync('git', ['log', '-1', '--format=%an <%ae>'], { cwd: custom, encoding: 'utf8' });
+  assert.equal(author.trim(), 'VTL tests <test@example.invalid>');
+  const readme = join(custom, 'README.md');
+  writeFileSync(readme, 'keep');
+  assert.throws(() => init(), /new or empty directory/);
+  assert.equal(readFileSync(readme, 'utf8'), 'keep');
+  assert.ok(!existsSync(join(root, 'content')));
+});
+
+test('first commit uses the new repository and includes globally ignored template files', t => {
+  const { root, env, init } = templateWorkspace(t);
+  const content = join(root, 'content');
+  const ignore = join(root, 'ignore');
+  writeFileSync(ignore, '*.txt\n');
+  writeFileSync(env.GIT_CONFIG_GLOBAL, '[core]\nexcludesFile = "' + ignore.replaceAll('\\', '/') + '"\n');
+  env.GIT_DIR = join(root, 'external-git');
+  env.GIT_INDEX_FILE = join(root, 'external-index');
+  init();
+  assert.ok(!existsSync(env.GIT_DIR) && !existsSync(env.GIT_INDEX_FILE));
+  const file = 'locals/星际 Demo/base/versions/1.1.0/hello.txt';
+  const committed = execFileSync('git', ['-C', content, 'show', 'HEAD:' + file]);
+  assert.deepEqual(committed, readFileSync(join(content, file)));
+});
+
+test('failed first commit leaves both missing and empty destinations ready for retry', t => {
+  const { root, env, init } = templateWorkspace(t);
+  const content = join(root, 'content');
+  writeFileSync(env.GIT_CONFIG_GLOBAL, '[commit]\ngpgSign = true\n[gpg]\nprogram = vtl-missing-test-signer\n');
+  assert.throws(() => init('--if-missing'));
+  assert.ok(!existsSync(content));
+  mkdirSync(content);
+  assert.throws(() => init());
+  assert.deepEqual(readdirSync(content), []);
+  writeFileSync(env.GIT_CONFIG_GLOBAL, '');
+  init();
+  assert.ok(existsSync(join(content, '.git', 'HEAD')));
+});
+
+test('initialization and builds keep content repositories out of replaceable directories', t => {
+  const { code, env, init } = templateWorkspace(t);
+  for (const path of ['.workspace/locals/staging', 'dist/subdir']) {
+    env.VTL_CONTENT_DIR = path;
+    assert.throws(() => init(), /outside build directories/);
+    const dir = join(code, path);
+    assert.ok(!existsSync(dir));
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir, env });
+    const head = join(dir, '.git', 'HEAD');
+    const saved = readFileSync(head);
+    for (const op of ['locals', 'build', 'prepare']) {
+      assert.throws(() => execFileSync(binary, [op], { cwd: code, env, stdio: 'pipe' }), /outside build directories/);
+      assert.deepEqual(readFileSync(head), saved);
+    }
+  }
+});
+
+test('automatic initialization commits a buildable template without configuring Git identity', t => {
+  const { root, code, env, init } = templateWorkspace(t);
+  const content = join(root, 'content');
+  const git = (...args) => execFileSync('git', args, { cwd: content, env, encoding: 'utf8' }).trim();
+  init('--if-missing');
+  assert.equal(git('branch', '--show-current'), 'main');
+  assert.equal(git('log', '--format=%an <%ae>'), 'VTL Content Server <vtl@example.invalid>');
+  assert.ok(!existsSync(env.GIT_CONFIG_GLOBAL));
+  assert.doesNotMatch(git('config', '--local', '--list'), /user\.(name|email)=/);
+  assert.equal(git('status', '--porcelain'), '');
+  assert.deepEqual(readdirSync(join(content, 'products')), []);
+  assert.ok(!existsSync(join(root, 'keys')));
+  const product = '星际 Demo';
+  createKeys(join(root, 'keys', product));
+  const dist = join(code, '.workspace/locals/dist');
+  execFileSync(binary, ['locals'], { cwd: code, env });
+  const jws = JSON.parse(readFileSync(join(dist, 'products', product, 'index.json')));
+  const { packages } = JSON.parse(Buffer.from(jws.payload, 'base64url'));
+  assert.deepEqual(packages.map(p => [p.package, p.platform]), [
+    ['base', 'any'], ['语言包 zh-CN', 'linux-x64'], ['语言包 zh-CN', 'windows-x64']
+  ]);
+  const base = packages[0];
+  assert.equal(base.current, '1.1.0');
+  assert.deepEqual(base.versions.stable.map(r => r.version), ['1.1.0', '1.0.0']);
+  assert.deepEqual(base.versions.unstable.map(r => r.version), ['1.2.0+build.7', '1.2.0-beta.1']);
+  assert.equal(readdirSync(join(dist, 'manifests')).length, 6);
+  assert.equal(readdirSync(join(dist, 'objects')).length, 5);
+  const head = git('rev-parse', 'HEAD');
+  writeFileSync(join(content, 'README.md'), 'keep');
+  init('--if-missing');
+  assert.equal(git('rev-parse', 'HEAD'), head);
+  assert.equal(readFileSync(join(content, 'README.md'), 'utf8'), 'keep');
+});
+
+test('automatic initialization skips existing directories, including empty ones', t => {
+  const { root, init } = templateWorkspace(t);
+  const content = join(root, 'content');
+  mkdirSync(content);
+  init('--if-missing');
+  assert.deepEqual(readdirSync(content), []);
+  writeFileSync(join(content, 'keep'), 'keep');
+  init('--if-missing');
+  assert.deepEqual(readdirSync(content), ['keep']);
+});
+
+test('Node PEM, ES512 signatures in both directions, live checks against a local snapshot', async t => {
+  const { root, code } = workspace(t);
+  const content = join(root, '测试 content');
+  const product = 'RokuRoku 测试 #1+%2F 🎮';
+  const unit = join(content, 'products', product, 'base');
+  mkdirSync(join(unit, 'versions', '1.0.0'), { recursive: true });
+  const { publicKey, privateKey } = createKeys(join(root, 'custom-keys', product));
   writeFileSync(join(unit, 'package.toml'), 'schema_version=1\npackage="base"\ncurrent="1.0.0"\n');
   const data = Buffer.from([0, 13, 10, 255]);
   writeFileSync(join(unit, 'versions', '1.0.0', 'data.bin'), data);
@@ -33,8 +171,8 @@ test('Node PEM, ES512 signatures in both directions, live checks against a local
   git('init', '-b', 'main');
   git('add', 'products');
   git('-c', 'user.name=VTL tests', '-c', 'user.email=test@example.invalid', 'commit', '--no-gpg-sign', '-m', 'fixture');
-  const tool = (cmd) => execFileSync(join(target, 'debug', 'vtl-content' + (process.platform === 'win32' ? '.exe' : '')), [cmd], {
-    cwd: code, env: { ...process.env, VTL_KEYS_DIR: join(root, 'custom-keys') }
+  const tool = (cmd) => execFileSync(binary, [cmd], {
+    cwd: code, env: { ...process.env, VTL_CONTENT_DIR: content, VTL_KEYS_DIR: join(root, 'custom-keys') }
   });
   tool('build');
   const path = join(code, 'dist', 'products', product, 'index.json');

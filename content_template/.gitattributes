@@ -1,0 +1,4 @@
+* text=auto
+*.toml text eol=lf
+*.md text eol=lf
+**/versions/** -text -filter -ident -working-tree-encoding

@@ -81,6 +81,7 @@ impl Repo {
     fn tool(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vtl-content"));
         cmd.current_dir(self.0.path().join("code"))
+            .env_remove("VTL_CONTENT_DIR")
             .env_remove("VTL_KEYS_DIR");
         cmd
     }
@@ -237,6 +238,37 @@ fn locals_read_the_worktree_without_changing_git() {
         fs::read(dist.join("products/game/index.json")).unwrap(),
         raw
     );
+}
+
+#[test]
+fn selected_repository_owns_the_worktree_and_release_history() {
+    let repo = Repo::new();
+    let other = Repo::new();
+    let content = other.0.path().join("content");
+    let unit = content.join("locals/game/base");
+    write(
+        unit.join("package.toml"),
+        "schema_version=1\npackage='base'\ncurrent='1.0.0'\n",
+    );
+    write(unit.join("versions/1.0.0/data"), "preview");
+    other.config("game/base", "1.0.0", "");
+    other.put("game/base/versions/1.0.0/data", "release");
+    other.commit();
+    let run = |args: &[&str]| {
+        success(
+            repo.tool()
+                .env("VTL_CONTENT_DIR", &content)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    run(&["locals"]);
+    run(&["prepare"]);
+    let id = other.git(&["rev-parse", "refs/vtl/pending"]);
+    run(&["confirm", &id]);
+    assert_eq!(id, other.git(&["rev-parse", "refs/vtl/releases"]));
+    assert!(repo.git(&["for-each-ref", "refs/vtl/"]).is_empty());
 }
 
 #[test]

@@ -4,17 +4,42 @@ use semver::Version;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
+    env, fs,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
+    sync::LazyLock,
 };
 
-const CONTENT: &str = "../content";
+static CONTENT: LazyLock<PathBuf> = LazyLock::new(|| {
+    env::var_os("VTL_CONTENT_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("../content"))
+});
 
-pub fn git_cmd() -> Command {
+pub fn check_content_location() -> Result<()> {
+    let root = CONTENT
+        .canonicalize()
+        .with_context(|| format!("content repository: {}", CONTENT.display()))?;
+    for output in [Path::new(".workspace"), Path::new("dist")] {
+        if output.try_exists()? {
+            ensure!(
+                !root.starts_with(output.canonicalize()?),
+                "content repository must be outside build directories: {}",
+                CONTENT.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn git_cmd() -> Command {
     let mut cmd = Command::new("git");
-    cmd.args(["--no-optional-locks", "-C", CONTENT]);
+    // Never discover a parent repository when the selected directory is not a Git root.
+    cmd.args(["--no-optional-locks", "-C"])
+        .arg(&*CONTENT)
+        .arg("--git-dir=.git");
     cmd
 }
 
@@ -82,7 +107,7 @@ impl Blobs {
             process, stream, ..
         } = self
         else {
-            let mut file = fs::File::open(Path::new(CONTENT).join(id))?;
+            let mut file = fs::File::open(CONTENT.join(id))?;
             let size = file.metadata()?.len();
             return consume(&mut file, size);
         };
@@ -183,13 +208,12 @@ pub struct Input {
 
 // Tracked paths can be absent on disk. Never follow links to files outside locals/.
 fn local_file<'a>(path: &'a str, dirs: &mut HashSet<&'a str>) -> Result<bool> {
-    let root = Path::new(CONTENT);
     for (end, _) in path.match_indices('/') {
         let dir = &path[..end];
         if dirs.contains(dir) {
             continue;
         }
-        let meta = match fs::symlink_metadata(root.join(dir)) {
+        let meta = match fs::symlink_metadata(CONTENT.join(dir)) {
             Ok(meta) => meta,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
@@ -200,7 +224,7 @@ fn local_file<'a>(path: &'a str, dirs: &mut HashSet<&'a str>) -> Result<bool> {
         ensure!(meta.is_dir(), "unsupported local directory {dir}");
         dirs.insert(dir);
     }
-    let full = root.join(path);
+    let full = CONTENT.join(path);
     match fs::symlink_metadata(&full) {
         Ok(meta) if meta.is_file() => Ok(true),
         Ok(meta) if meta.is_dir() && !full.join(".git").try_exists()? => Ok(false),

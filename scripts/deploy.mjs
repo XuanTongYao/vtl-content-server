@@ -9,7 +9,8 @@ const run = (cmd, args, env = {}) => execFileSync(cmd, args, {
   stdio: 'inherit', env: { ...process.env, ...env }
 });
 const tool = (...args) => run('cargo', ['+stable', 'run', '--locked', '--release', '--', ...args]);
-const git = (...args) => execFileSync('git', ['-C', '../content', ...args], {
+const content = process.env.VTL_CONTENT_DIR || '../content';
+const git = (...args) => execFileSync('git', ['-C', content, '--git-dir=.git', ...args], {
   encoding: 'utf8', maxBuffer: 128 * 1024 * 1024
 }).trim();
 
