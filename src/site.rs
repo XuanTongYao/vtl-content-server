@@ -4,7 +4,7 @@ use crate::{
     manifest::*,
     signing::{Jws, ProductKey},
     source::{self, Blobs},
-    verify,
+    transforms, verify,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -101,27 +101,44 @@ fn build(op: &str, keys: &Path) -> Result<()> {
         Cache::load(work)?
     };
     let mut products = BTreeMap::<String, Vec<Package>>::new();
+    let mut transforms = transforms::Session::new(keys);
     for (variant, input) in inputs {
         let mut versions = Versions::default();
-        for (v, entries) in input.versions {
-            let mut files = Vec::with_capacity(entries.len());
-            for (path, id) in entries {
+        for snapshot in input.versions {
+            let mut files = Vec::with_capacity(snapshot.files.len());
+            for (path, id) in snapshot.files {
                 let data = cache
-                    .materialize(&id, &mut blobs, &stage)
-                    .with_context(|| format!("{}: {path}", variant.key(&v.to_string())))?;
+                    .materialize(&id, &mut blobs)
+                    .with_context(|| format!("{}: {path}", variant.key(&snapshot.version)))?;
                 files.push(File { path, data });
+            }
+            if !input.transforms.is_empty() {
+                files = transforms
+                    .run(files, &input.transforms, &mut cache, &variant.product)
+                    .with_context(|| variant.key(&snapshot.version))?;
+            }
+            for file in &files {
+                cache.link_chunks(&file.data, &stage).with_context(|| {
+                    format!("{}: {}", variant.key(&snapshot.version), file.path)
+                })?;
             }
             let value = Manifest {
                 schema_version: 1,
                 variant: variant.clone(),
-                version: v.to_string(),
+                version: snapshot.version,
                 files,
             };
             let raw = serde_json::to_vec(&value)?;
             let digest = hash(&raw);
-            ledger.record(variant.key(&value.version), &digest)?;
+            ledger.record(&value, &digest)?;
             write_asset(&stage, &manifest_path(&digest), &raw)?;
-            versions.push(&v, digest);
+            versions.push(
+                Release {
+                    version: value.version,
+                    manifest_sha512: digest,
+                },
+                snapshot.stable,
+            );
         }
         products.entry(variant.product).or_default().push(Package {
             package: variant.package,

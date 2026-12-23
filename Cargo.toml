@@ -6,16 +6,14 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+base16ct = { version = "1", features = ["alloc"] }
 base64 = "0.22"
 fastcdc = "5"
 jsonschema = { version = "0.37", default-features = false }
-p521 = { version = "0.13", features = ["ecdsa", "pem"] }
-pkcs8 = { version = "0.10", features = ["pem"] }
+p521 = { version = "0.14.1", features = ["ecdsa", "pem"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
-toml = "1"
-
-[dev-dependencies]
+sha2 = "0.11"
 tempfile = "3"
+toml = "1"

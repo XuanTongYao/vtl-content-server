@@ -2,3 +2,4 @@
 *.toml text eol=lf
 *.md text eol=lf
 **/versions/** -text -filter -ident -working-tree-encoding
+**/persistent/** -text -filter -ident -working-tree-encoding

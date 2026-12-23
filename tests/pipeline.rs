@@ -1,6 +1,6 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use p521::SecretKey;
-use pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
+use p521::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
 use serde_json::Value;
 use std::{
     fs,
@@ -442,6 +442,184 @@ fn history_survives_exclusion_deletion_and_rollback() {
         serde_json::from_slice::<Value>(&repo.raw("products/game/index.json")).unwrap()["payload"]
     );
     repo.publish();
+}
+
+#[test]
+fn persistent_updates_do_not_erase_semver_history() {
+    let repo = Repo::new();
+    let versioned = "game/base/versions/1.0.0/data";
+    let persistent = "game/base/persistent/子目录/data";
+    repo.config("game/base", "1.0.0", "");
+    repo.put(versioned, "release");
+    repo.commit();
+    repo.publish();
+    let original = repo.index();
+    assert_eq!(original["packages"][0]["current"], "1.0.0");
+
+    repo.git(&["rm", "--", &format!("products/{versioned}")]);
+    repo.config("game/base", "persistent", "");
+    repo.put(persistent, "first");
+    repo.commit();
+    repo.publish();
+    let first = repo.index();
+    let package = &first["packages"][0];
+    assert_eq!(package["current"], "persistent");
+    let versions = &package["versions"];
+    assert_eq!(versions["unstable"], serde_json::json!([]));
+    assert_eq!(versions["stable"].as_array().unwrap().len(), 1);
+    assert_eq!(versions["stable"][0]["version"], "persistent");
+    repo.put(persistent, "second");
+    repo.commit();
+    repo.publish();
+    success(repo.run(&["verify"]));
+    assert_ne!(
+        repo.index()["packages"][0]["versions"]["stable"][0]["manifest_sha512"],
+        versions["stable"][0]["manifest_sha512"]
+    );
+
+    repo.git(&["rm", "--", &format!("products/{persistent}")]);
+    repo.config("game/base", "1.0.0", "");
+    repo.put(versioned, "replacement");
+    repo.commit();
+    repo.fails("prepare", "immutable published version");
+    repo.put(versioned, "release");
+    repo.commit();
+    repo.publish();
+    assert_eq!(repo.index(), original);
+}
+
+#[test]
+fn sign_obeys_suffixes_snapshots_and_immutable_releases() {
+    let repo = Repo::new();
+    let sign = "[[transforms]]\nname='sign'\nparams=[['.pck', '.tar.gz', '.gz', '.sig']]";
+    repo.config("game/pkg", "1.0.0", sign);
+    for path in ["a/data.pck", "b.PCK", "c.tar.gz", "manual.sig", "skip"] {
+        repo.put(&format!("game/pkg/versions/1.0.0/{path}"), path);
+    }
+    repo.put("game/pkg/versions/1.1.0-beta.1/empty.pck", []);
+    repo.commit();
+    repo.publish();
+    let index = repo.index();
+    let files = |group: &str| {
+        let sha = index["packages"][0]["versions"][group][0]["manifest_sha512"]
+            .as_str()
+            .unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&repo.raw(&format!("manifests/{sha}.json"))).unwrap();
+        manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        files("stable"),
+        [
+            "a/data.pck",
+            "a/data.pck.sig",
+            "b.PCK",
+            "c.tar.gz",
+            "c.tar.gz.sig",
+            "manual.sig",
+            "manual.sig.sig",
+            "skip"
+        ]
+    );
+    assert_eq!(files("unstable"), ["empty.pck", "empty.pck.sig"]);
+    repo.publish();
+    assert_eq!(repo.index(), index);
+    assert!(repo.git(&["status", "--porcelain"]).is_empty());
+    repo.config("game/pkg", "1.0.0", "");
+    repo.commit();
+    repo.fails("build", "immutable published version");
+}
+
+#[test]
+fn enabling_sign_requires_excluding_already_published_versions() {
+    let repo = Repo::new();
+    let unit = "game/base";
+    repo.config(unit, "1.0.0", "");
+    repo.put("game/base/versions/1.0.0/game.pck", "original");
+    repo.commit();
+    repo.publish();
+    let original = repo.index();
+    let sign = "[[transforms]]\nname='sign'\nparams=[['.pck']]";
+    repo.config(unit, "2.0.0", sign);
+    repo.put("game/base/versions/2.0.0/game.pck", "updated");
+    repo.commit();
+    repo.fails("prepare", "immutable published version");
+    assert_eq!(repo.index(), original);
+    repo.config(
+        unit,
+        "2.0.0",
+        &format!("exclude_versions=['1.0.0']\n{sign}"),
+    );
+    repo.commit();
+    repo.publish();
+    success(repo.run(&["gc"]));
+    success(repo.run(&["verify"]));
+    assert_eq!(repo.index()["packages"][0]["current"], "2.0.0");
+}
+
+#[test]
+fn transform_errors_and_persistent_layout_are_checked_before_publication() {
+    let repo = Repo::new();
+    let unit = repo.0.path().join("content/locals/game/base");
+    let config = |current: &str, extra: &str| {
+        write(
+            unit.join("package.toml"),
+            format!("schema_version=1\npackage='base'\ncurrent='{current}'\n{extra}\n"),
+        );
+    };
+    config("persistent", "");
+    repo.fails("locals", "persistent");
+    write(unit.join("persistent/a.pck"), "first");
+    config("persistent", "exclude_versions=['1.0.0']");
+    repo.fails("locals", "schema /exclude_versions");
+    config("Persistent", "");
+    repo.fails("locals", "schema");
+    config("1.0.0", "");
+    repo.fails("locals", "persistent");
+    config("persistent", "");
+    let mixed = unit.join("versions/1.0.0/a.pck");
+    write(&mixed, "second");
+    repo.fails("locals", "persistent");
+    fs::remove_file(mixed).unwrap();
+    for params in [
+        "[]",
+        "[[]]",
+        "['.pck']",
+        "[['.pck', 1]]",
+        "[['.pck'], ['.txt']]",
+        "[['.']]",
+        "[['pck']]",
+        "[['.*']]",
+        "[['.dir/file']]",
+    ] {
+        config(
+            "persistent",
+            &format!("[[transforms]]\nname='sign'\nparams={params}"),
+        );
+        repo.fails("locals", "schema /transforms");
+    }
+    let sign = "[[transforms]]\nname='sign'\nparams=[['.pck']]";
+    config("persistent", &sign.replace("sign", "unknown"));
+    repo.fails("locals", "schema /transforms");
+    config(
+        "persistent",
+        &format!("{sign}\n{}", sign.replace(".pck", ".dll")),
+    );
+    repo.fails("locals", "duplicate transform");
+    config("persistent", sign);
+    let conflict = unit.join("persistent/a.pck.sig");
+    write(&conflict, "original");
+    repo.fails("locals", "a.pck.sig");
+    assert_eq!(fs::read(&conflict).unwrap(), b"original");
+    fs::remove_file(&conflict).unwrap();
+    write(conflict.join("child"), "original");
+    repo.fails("locals", "a.pck.sig");
+    assert!(!repo.0.path().join("code/.workspace/locals/dist").exists());
 }
 
 #[test]

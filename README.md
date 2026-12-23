@@ -25,7 +25,7 @@ vtl-content-server/
 - `private.pem` 是未加密的 PKCS#8 PEM 私钥。限制读取权限并单独备份，切勿提交到 Git 或上传到站点。
 - `public.pem` 是对应的 SPKI PEM 公钥。演练和正式产品请使用不同的产品 ID 和密钥对。
 
-构建命令不会生成密钥。演练时每个产品都需要两个文件。正式构建始终需要公钥，能复用有效签名时可以不读取私钥。
+构建命令不会生成密钥。演练时每个产品都需要两个文件。正式构建始终需要公钥。生成新的索引签名或使用 [`sign` 文件变换](TRANSFORMS.md#sign) 签署文件时还需要私钥。
 
 密钥根目录由 `VTL_KEYS_DIR` 指定，未设置或为空时使用 `../keys/`。相对路径从 `code/` 解析。若在 PowerShell 执行 `$env:VTL_KEYS_DIR = 'D:\VTL-Keys'`，则 `星际 Demo` 的密钥应放在 `D:\VTL-Keys\星际 Demo\`。
 
@@ -113,6 +113,7 @@ package = "base"
 platform = "windows-x64"
 current = "1.1.0"
 exclude_versions = ["0.9.0"]
+transforms = []
 ```
 
 上例会发布 `1.1.0` 和 `1.2.0-beta.1`，默认版本为 `1.1.0`。`0.9.0` 保留在仓库中，索引不列出该版本。
@@ -124,8 +125,9 @@ exclude_versions = ["0.9.0"]
 | `schema_version` | 必填 | 固定为整数 `1` |
 | `package` | 必填 | 包 ID，在同一产品下与 `platform` 组成唯一标识 |
 | `platform` | 默认 `"any"` | 平台 ID |
-| `current` | 必填 | 默认版本的完整版本号，必须有对应目录且未被排除 |
-| `exclude_versions` | 默认 `[]` | 从索引中排除的完整版本号，每项必须有对应目录且不能重复 |
+| `current` | 必填 | 未被排除的完整版本号，或小写的 `"persistent"` |
+| `exclude_versions` | 默认 `[]` | 从索引中排除的版本，每项必须有对应目录且不能重复。持久包只允许空数组 |
+| `transforms` | 默认 `[]` | 按声明顺序执行的[文件变换](TRANSFORMS.md)，可为指定后缀的文件生成 `.sig` |
 
 产品名和包名支持 Unicode，保留原文和大小写。名称不能为空或只包含空白字符。
 
@@ -133,7 +135,34 @@ exclude_versions = ["0.9.0"]
 - 包名由 `package` 指定，例如 `"语音包 / 日本語"`。包名不参与下载路径的拼接。同一产品、同一平台下的包名按原文区分大小写。
 - 平台 ID 只允许小写英文字母、数字、`-` 和 `_`，首字符必须是字母或数字。
 
-版本目录名遵循 SemVer 2.0.0，每个目录至少包含一个已提交的普通文件。
+普通包的版本目录名遵循 SemVer 2.0.0，每个目录至少包含一个普通文件。
+
+### 持久版本
+
+需要在同一个版本名下持续更新内容时，将 `current` 设为 `"persistent"`。以模板中的 Windows 语言包为例，文件直接放在 `persistent/` 下，保留文件自身的子目录。一个包目录只使用 `versions/` 或 `persistent/` 其中一种布局。
+
+```text
+text-windows/
+├── package.toml
+└── persistent/
+    └── 文本/问候.txt
+```
+
+```toml
+schema_version = 1
+package = "语言包 zh-CN"
+platform = "windows-x64"
+current = "persistent"
+exclude_versions = []
+
+[[transforms]]
+name = "sign"
+params = [[".txt"]]
+```
+
+`persistent/` 至少要有一个普通文件。`exclude_versions` 可以省略。上例的清单包含 `文本/问候.txt` 和 `文本/问候.txt.sig`，原始内容目录只保留前者。
+
+正式构建读取 Git 中的原始字节。请确保内容仓库的 `.gitattributes` 包含[模板](content_template/.gitattributes)中的 `**/versions/**` 和 `**/persistent/**` 规则，避免提交时转换换行或应用文件过滤器。
 
 ## 正式构建与发布
 
@@ -256,9 +285,25 @@ npm run deploy
 
 确认 `schema_version` 为 `1`，`product` 与请求的产品 ID 一致。按 `package` 和 `platform` 找到目标包，再在两个数组中查找 `version` 与 `current` 完全相同的条目。上例中，`base` 在 `any` 平台的默认版本是 `1.1.0`。
 
-- `stable` 只收录纯 `X.Y.Z`。带预发布标识或构建元数据的版本都在 `unstable` 中。没有对应版本时，该组为空数组。
+- 普通包的 `stable` 只收录纯 `X.Y.Z`，带预发布标识或构建元数据的版本都在 `unstable` 中。
 - 各组按 SemVer 优先级降序排列，同优先级按完整版本字符串升序排列。匹配时保留 `+` 后的构建元数据。
 - `current` 由发布者指定，可以指向任一组。不要用数组首项推断默认版本。
+
+`current` 为 `"persistent"` 时，该包是持久包。`stable` 中唯一条目的 `version` 和独立清单的 `version` 均为 `"persistent"`，`unstable` 始终为空。判断内容是否更新时比较 `manifest_sha512`。下例用尖括号标出随内容变化的哈希。
+
+```json
+{
+  "package": "语言包 zh-CN",
+  "platform": "windows-x64",
+  "current": "persistent",
+  "versions": {
+    "stable": [
+      { "version": "persistent", "manifest_sha512": "<清单的 SHA-512>" }
+    ],
+    "unstable": []
+  }
+}
+```
 
 ### 3. 下载并校验版本清单
 
@@ -298,7 +343,9 @@ npm run deploy
 
 ## 版本回退与发布恢复
 
-同一产品、包和平台下，已发布的完整版本号始终对应同一份清单。即使删除目录或排除版本，也不能用原版本号发布不同内容。更新文件时请新增版本目录。回退时将 `current` 改为已有且未排除的版本，提交后重新发布。
+同一产品、包和平台下，已发布的 SemVer 版本始终对应同一份清单。更新文件时请新增版本目录。回退时将 `current` 改为已有且未排除的版本，提交后重新发布。
+
+持久包可以直接修改 `persistent/` 下的文件，提交后重新发布。需要回退时，恢复相应文件并重新发布。允许在两种模式间切换，切换模式、删除目录或排除版本均不会解除已发布 SemVer 版本的内容保护。
 
 若上传中断或构建提示 `pending deployment`，请保留 `dist/`，执行 `npm run recover` 查看候选提交 ID 和远端部署历史。根据结果选择操作。
 
@@ -324,4 +371,4 @@ npm test
 cargo +stable test --release --locked -- --ignored --nocapture
 ```
 
-常规测试包含临时 Git 仓库、Node.js 双向签名兼容性和回环 HTTP 请求。最后一条命令额外测试超过 4 GiB 的流以及真实的 Git 大文件提交，需要预留至少 5 GiB 临时空间。所有测试均无需正式私钥或 Cloudflare 登录。
+常规测试包含临时 Git 仓库、Node.js 索引及文件验签、持久版本更新和回环 HTTP 请求。最后一条命令额外测试 1 GiB 变换缓冲区、超过 4 GiB 的流以及 Git 大文件提交。请预留 1 GiB 以上可用内存和至少 5 GiB 临时空间。所有测试均无需正式私钥或 Cloudflare 登录。

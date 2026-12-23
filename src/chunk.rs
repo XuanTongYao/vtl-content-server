@@ -43,12 +43,10 @@ impl<'a> Cache<'a> {
         Ok(cache)
     }
 
-    pub fn materialize(&mut self, id: &str, blobs: &mut Blobs, stage: &Path) -> Result<Content> {
+    pub fn materialize(&mut self, id: &str, blobs: &mut Blobs) -> Result<Content> {
         // A working-tree path can change between builds. Only Git IDs identify immutable bytes.
         if matches!(blobs, Blobs::Worktree) {
-            let data = blobs.read(id, |reader, size| split(reader, size, self.root))?;
-            self.link_chunks(&data, stage)?;
-            return Ok(data);
+            return blobs.read(id, |reader, size| split(reader, size, self.root));
         }
         let key = format!("fastcdc-v2020:{MIN}:{AVG}:{MAX}:level1:0:{id}");
         let first = self.active.insert(key.clone());
@@ -63,14 +61,23 @@ impl<'a> Cache<'a> {
             let data = blobs.read(id, |reader, size| split(reader, size, self.root))?;
             self.files.insert(key.clone(), data);
         }
-        let data = self.files[&key].clone();
-        if first {
-            self.link_chunks(&data, stage)?;
-        }
+        Ok(self.files[&key].clone())
+    }
+
+    pub fn read_chunk(&self, chunk: &Chunk) -> Result<Vec<u8>> {
+        Ok(fs::read(self.root.join(object_path(&chunk.sha512)))?)
+    }
+
+    pub fn generated(&mut self, reader: &mut dyn Read, size: u64) -> Result<Content> {
+        let data = split(reader, size, self.root)?;
+        // Keep the final output's chunks alive across gc, just like Git-backed content.
+        let key = format!("generated:{}", data.sha512);
+        self.active.insert(key.clone());
+        self.files.insert(key, data.clone());
         Ok(data)
     }
 
-    fn link_chunks(&mut self, data: &Content, stage: &Path) -> Result<()> {
+    pub fn link_chunks(&mut self, data: &Content, stage: &Path) -> Result<()> {
         for chunk in &data.chunks {
             if self.linked.insert(chunk.sha512.clone()) {
                 let path = object_path(&chunk.sha512);
@@ -168,7 +175,7 @@ fn split(reader: &mut dyn Read, size: u64, root: &Path) -> Result<Content> {
     );
     Ok(Content {
         size,
-        sha512: format!("{:x}", whole.finalize()),
+        sha512: base16ct::lower::encode_string(&whole.finalize()),
         chunks,
     })
 }

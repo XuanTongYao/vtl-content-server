@@ -1,9 +1,12 @@
-use crate::manifest::{Variant, compare};
+use crate::{
+    manifest::{PERSISTENT, Variant, compare, stable},
+    transforms::Transform,
+};
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     env, fs,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -186,6 +189,30 @@ pub fn check_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+// Directories are implicit in a file list. A file may never mask one of them,
+// including on case-insensitive filesystems.
+#[derive(Default)]
+pub struct Paths<'a>(HashMap<String, (&'a str, bool)>);
+
+impl<'a> Paths<'a> {
+    pub fn add(&mut self, path: &'a str) -> Result<()> {
+        let mut name = path;
+        loop {
+            let file = name == path;
+            if let Some((old, was_file)) = self.0.insert(name.to_lowercase(), (name, file)) {
+                ensure!(old == name, "path case collision: {old} and {name}");
+                ensure!(!file && !was_file, "path conflict: {name}");
+                break;
+            }
+            let Some((dir, _)) = name.rsplit_once('/') else {
+                break;
+            };
+            name = dir;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 struct Config {
     package: String,
@@ -193,17 +220,83 @@ struct Config {
     current: String,
     #[serde(default)]
     exclude_versions: Vec<String>,
+    #[serde(default)]
+    transforms: Vec<Transform>,
 }
+
+type Files = BTreeMap<String, String>;
 
 #[derive(Default)]
 struct Folder {
     config: Option<String>,
-    files: BTreeMap<String, BTreeMap<String, String>>,
+    files: BTreeMap<String, Files>,
+    persistent: Files,
 }
 
 pub struct Input {
     pub current: String,
-    pub versions: Vec<(Version, BTreeMap<String, String>)>,
+    pub versions: Vec<Snapshot>,
+    pub transforms: Vec<Transform>,
+}
+
+pub struct Snapshot {
+    pub version: String,
+    pub stable: bool,
+    pub files: Files,
+}
+
+impl Folder {
+    fn snapshots(self, cfg: &Config, unit: &str) -> Result<Vec<Snapshot>> {
+        if cfg.current == PERSISTENT {
+            ensure!(
+                self.files.is_empty(),
+                "persistent package cannot contain versions/"
+            );
+            ensure!(
+                !self.persistent.is_empty(),
+                "missing or empty persistent/ directory"
+            );
+            return Ok(vec![Snapshot {
+                version: PERSISTENT.into(),
+                stable: true,
+                files: self.persistent,
+            }]);
+        }
+        ensure!(
+            self.persistent.is_empty(),
+            "persistent/ requires current = 'persistent'"
+        );
+        Version::parse(&cfg.current)?;
+        let excluded: HashSet<_> = cfg.exclude_versions.iter().collect();
+        for v in &cfg.exclude_versions {
+            Version::parse(v)?;
+            ensure!(self.files.contains_key(v), "unknown excluded version {v}");
+        }
+        ensure!(
+            self.files.contains_key(&cfg.current) && !excluded.contains(&cfg.current),
+            "current {} missing or excluded",
+            cfg.current
+        );
+        let mut versions = Vec::new();
+        for (v, files) in self.files {
+            let version = Version::parse(&v).with_context(|| format!("invalid version {v}"))?;
+            if excluded.contains(&v) {
+                println!("Excluded: {unit}/{v}");
+            } else {
+                let stable = stable(&version);
+                versions.push((
+                    version,
+                    Snapshot {
+                        version: v,
+                        stable,
+                        files,
+                    },
+                ));
+            }
+        }
+        versions.sort_by(|a, b| compare(&a.0, &b.0));
+        Ok(versions.into_iter().map(|(_, snapshot)| snapshot).collect())
+    }
 }
 
 // Tracked paths can be absent on disk. Never follow links to files outside locals/.
@@ -261,7 +354,7 @@ pub fn snapshot(blobs: &mut Blobs) -> Result<BTreeMap<Variant, Input>> {
         ),
     };
     let mut folders = BTreeMap::<(&str, &str), Folder>::new();
-    let mut names = BTreeMap::new();
+    let mut names = Paths::default();
     let mut dirs = HashSet::new();
     for entry in tree.split_terminator('\0') {
         let (id, path) = match blobs {
@@ -279,22 +372,7 @@ pub fn snapshot(blobs: &mut Blobs) -> Result<BTreeMap<Variant, Input>> {
         if matches!(blobs, Blobs::Worktree) && !local_file(path, &mut dirs)? {
             continue;
         }
-        let mut name = path;
-        loop {
-            match names.insert(name.to_lowercase(), name) {
-                Some(old) => {
-                    ensure!(old == name, "path case collision: {old} and {name}");
-                    break;
-                }
-                None => {
-                    if let Some((dir, _)) = name.rsplit_once('/') {
-                        name = dir
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
+        names.add(path)?;
         let mut parts = path.splitn(4, '/');
         let (Some(base), Some(product), Some(unit), Some(tail)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -305,6 +383,8 @@ pub fn snapshot(blobs: &mut Blobs) -> Result<BTreeMap<Variant, Input>> {
         let folder = folders.entry((product, unit)).or_default();
         if tail == "package.toml" {
             folder.config = Some(id.to_owned());
+        } else if let Some(file) = tail.strip_prefix("persistent/") {
+            folder.persistent.insert(file.into(), id.to_owned());
         } else if let Some((v, file)) = tail
             .strip_prefix("versions/")
             .and_then(|s| s.split_once('/'))
@@ -332,9 +412,12 @@ pub fn snapshot(blobs: &mut Blobs) -> Result<BTreeMap<Variant, Input>> {
     for ((product, unit), folder) in folders {
         check_product(product)?;
         let path = format!("{root}/{product}/{unit}/package.toml");
-        let id = folder.config.with_context(|| format!("missing {path}"))?;
+        let id = folder
+            .config
+            .as_deref()
+            .with_context(|| format!("missing {path}"))?;
         let cfg: Config = blobs
-            .read(&id, |reader, _| {
+            .read(id, |reader, _| {
                 let mut raw = String::new();
                 reader.read_to_string(&mut raw)?;
                 let value: serde_json::Value = toml::from_str(&raw)?;
@@ -345,31 +428,17 @@ pub fn snapshot(blobs: &mut Blobs) -> Result<BTreeMap<Variant, Input>> {
             })
             .with_context(|| path.clone())?;
         check_package(&cfg.package).with_context(|| path.clone())?;
-        Version::parse(&cfg.current).with_context(|| path.clone())?;
-        let excluded: HashSet<_> = cfg.exclude_versions.iter().collect();
-        for v in &cfg.exclude_versions {
-            Version::parse(v).with_context(|| path.clone())?;
+        let mut transforms = HashSet::new();
+        for transform in &cfg.transforms {
             ensure!(
-                folder.files.contains_key(v),
-                "{path}: unknown excluded version {v}"
+                transforms.insert(transform.name()),
+                "{path}: duplicate transform {}",
+                transform.name()
             );
         }
-        ensure!(
-            folder.files.contains_key(&cfg.current) && !excluded.contains(&cfg.current),
-            "{path}: current {} missing or excluded",
-            cfg.current
-        );
-        let mut versions = Vec::new();
-        for (v, files) in folder.files {
-            let version =
-                Version::parse(&v).with_context(|| format!("{path}: invalid version {v}"))?;
-            if !excluded.contains(&v) {
-                versions.push((version, files));
-            } else {
-                println!("Excluded: {product}/{unit}/{v}");
-            }
-        }
-        versions.sort_by(|a, b| compare(&a.0, &b.0));
+        let versions = folder
+            .snapshots(&cfg, &format!("{product}/{unit}"))
+            .with_context(|| path.clone())?;
         let variant = Variant {
             product: product.into(),
             package: cfg.package,
@@ -381,7 +450,8 @@ pub fn snapshot(blobs: &mut Blobs) -> Result<BTreeMap<Variant, Input>> {
                     variant,
                     Input {
                         current: cfg.current,
-                        versions
+                        versions,
+                        transforms: cfg.transforms,
                     }
                 )
                 .is_none(),

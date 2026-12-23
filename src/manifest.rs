@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use std::cmp::Ordering;
 
+pub const PERSISTENT: &str = "persistent";
+
 pub fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha512::digest(bytes))
+    base16ct::lower::encode_string(&Sha512::digest(bytes))
 }
 
 pub fn valid_hash(s: &str) -> bool {
@@ -98,7 +100,7 @@ pub struct Release {
     pub manifest_sha512: String,
 }
 
-fn stable(v: &Version) -> bool {
+pub fn stable(v: &Version) -> bool {
     v.pre.is_empty() && v.build.is_empty()
 }
 
@@ -109,16 +111,13 @@ pub fn compare(a: &Version, b: &Version) -> Ordering {
 }
 
 impl Versions {
-    pub fn push(&mut self, v: &Version, sha: String) {
-        let group = if stable(v) {
+    pub fn push(&mut self, release: Release, is_stable: bool) {
+        let group = if is_stable {
             &mut self.stable
         } else {
             &mut self.unstable
         };
-        group.push(Release {
-            version: v.to_string(),
-            manifest_sha512: sha,
-        });
+        group.push(release);
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Release> {
@@ -126,6 +125,14 @@ impl Versions {
     }
 
     pub fn validate(&self, current: &str) -> Result<()> {
+        if current == PERSISTENT {
+            ensure!(
+                matches!(self.stable.as_slice(), [only] if only.version == current)
+                    && self.unstable.is_empty(),
+                "invalid persistent version list"
+            );
+            return Ok(());
+        }
         ensure!(
             self.iter().any(|r| r.version == current),
             "current {current} is not published"
@@ -144,6 +151,32 @@ impl Versions {
                 prev = Some(v);
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_requires_a_single_matching_stable_release() -> Result<()> {
+        let release = |version: &str| Release {
+            version: version.into(),
+            manifest_sha512: String::new(),
+        };
+        let mut versions = Versions::default();
+        assert!(versions.validate(PERSISTENT).is_err());
+        versions.stable.push(release("1.0.0"));
+        versions.validate("1.0.0")?;
+        assert!(versions.validate(PERSISTENT).is_err());
+        versions.stable.push(release(PERSISTENT));
+        assert!(versions.validate("1.0.0").is_err());
+        assert!(versions.validate(PERSISTENT).is_err());
+        versions.stable.remove(0);
+        versions.validate(PERSISTENT)?;
+        versions.unstable.push(release("1.0.0-rc"));
+        assert!(versions.validate(PERSISTENT).is_err());
         Ok(())
     }
 }

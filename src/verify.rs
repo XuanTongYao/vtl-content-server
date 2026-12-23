@@ -2,7 +2,7 @@ use crate::{
     chunk::MAX,
     manifest::*,
     signing::{Jws, ProductKey},
-    source::{check_package, check_path, check_platform, check_product},
+    source::{Paths, check_package, check_path, check_platform, check_product},
 };
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha512};
@@ -109,17 +109,13 @@ pub fn site(root: &Path, keys: &Path) -> Result<()> {
                         && !manifest.files.is_empty(),
                     "wrong manifest identity"
                 );
-                let mut paths = HashSet::new();
-                for file in manifest.files {
+                let mut paths = Paths::default();
+                for file in &manifest.files {
                     check_path(&file.path)?;
-                    ensure!(
-                        paths.insert(file.path.to_lowercase()),
-                        "duplicate file: {}",
-                        file.path
-                    );
+                    paths.add(&file.path)?;
                     let mut whole = Sha512::new();
                     let mut size = 0u64;
-                    for c in file.data.chunks {
+                    for c in &file.data.chunks {
                         ensure!(
                             valid_hash(&c.sha512) && c.size > 0 && c.size <= MAX as u64,
                             "invalid chunk in {}",
@@ -144,7 +140,8 @@ pub fn site(root: &Path, keys: &Path) -> Result<()> {
                     }
                     ensure!(
                         size == file.data.size
-                            && format!("{:x}", whole.finalize()) == file.data.sha512,
+                            && base16ct::lower::encode_string(&whole.finalize())
+                                == file.data.sha512,
                         "file digest/length mismatch: {}",
                         file.path
                     );

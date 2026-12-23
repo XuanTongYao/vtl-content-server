@@ -1,4 +1,8 @@
-use crate::{signing::Jws, source::git};
+use crate::{
+    manifest::{Manifest, PERSISTENT},
+    signing::Jws,
+    source::git,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,7 +33,12 @@ pub fn load(id: &str) -> Result<Ledger> {
 }
 
 impl Ledger {
-    pub fn record(&mut self, key: String, hash: &str) -> Result<()> {
+    pub fn record(&mut self, manifest: &Manifest, hash: &str) -> Result<()> {
+        // Only immutable SemVer identities belong in the historical hash map.
+        if manifest.version == PERSISTENT {
+            return Ok(());
+        }
+        let key = manifest.variant.key(&manifest.version);
         if let Some(old) = self.hashes.get(&key) {
             ensure!(
                 old == hash,

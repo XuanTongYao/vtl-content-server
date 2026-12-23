@@ -2,15 +2,53 @@ use crate::manifest::hash;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use p521::{
-    PublicKey, SecretKey,
+    PublicKey,
     ecdsa::{
-        Signature, SigningKey, VerifyingKey,
-        signature::{Signer, Verifier},
+        DerSignature, Signature, SigningKey, VerifyingKey,
+        signature::{
+            Signer, Verifier,
+            hazmat::{PrehashSigner, PrehashVerifier},
+        },
     },
+    pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey},
 };
-use pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
+
+fn private_key(dir: &Path) -> Result<SigningKey> {
+    let path = dir.join("private.pem");
+    let pem = fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+    SigningKey::from_pkcs8_pem(&pem)
+        .map_err(|_| anyhow::anyhow!("invalid PKCS#8 P-521 key: {}", path.display()))
+}
+
+pub struct FileSigner(SigningKey);
+
+impl FileSigner {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let key = private_key(dir)?;
+        let product = ProductKey::load(dir)?;
+        ensure!(
+            key.verifying_key() == &product.public,
+            "private.pem and public.pem must match"
+        );
+        Ok(Self(key))
+    }
+
+    pub fn sign(&self, digest: &[u8]) -> Result<Vec<u8>> {
+        // The chunker already hashed the exact bytes being published.
+        ensure!(digest.len() == 64, "expected a SHA-512 digest");
+        let signature: DerSignature = self
+            .0
+            .sign_prehash(digest)
+            .map_err(|_| anyhow::anyhow!("P-521 file signing failed"))?;
+        self.0
+            .verifying_key()
+            .verify_prehash(digest, &signature)
+            .map_err(|_| anyhow::anyhow!("file signature verification failed"))?;
+        Ok(signature.as_bytes().to_vec())
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -70,12 +108,7 @@ impl ProductKey {
                 return Ok(old.clone());
             }
         }
-        let path = dir.join("private.pem");
-        let pem = fs::read_to_string(&path).with_context(|| path.display().to_string())?;
-        let secret = SecretKey::from_pkcs8_pem(&pem)
-            .map_err(|_| anyhow::anyhow!("invalid PKCS#8 P-521 key"))?;
-        let key = SigningKey::from_bytes(&secret.to_bytes())
-            .map_err(|_| anyhow::anyhow!("invalid secret key"))?;
+        let key = private_key(dir)?;
         let input = format!("{}.{payload}", self.header);
         let signature: Signature = key
             .try_sign(input.as_bytes())

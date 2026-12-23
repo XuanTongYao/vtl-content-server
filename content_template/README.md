@@ -40,6 +40,7 @@ package = "base"
 platform = "windows-x64"
 current = "1.1.0"
 exclude_versions = ["0.9.0"]
+transforms = []
 ```
 
 本例会公开 `1.1.0` 和 `1.2.0-beta.1` 下的全部已提交文件，默认版本为 `1.1.0`。`0.9.0` 保留在仓库中，索引不列出该版本。
@@ -50,7 +51,26 @@ exclude_versions = ["0.9.0"]
 - `platform` 默认值为 `"any"`，只允许小写英文字母、数字、短横线和下划线，首字符必须是字母或数字。
 - 版本目录名遵循 SemVer 2.0.0。纯 `X.Y.Z` 归入 `stable`，带预发布标识或构建元数据的版本归入 `unstable`。`current` 可以指向任一组中未被排除的完整版本号。
 - `exclude_versions` 可省略，默认公开所有版本。每项必须对应一个现有版本目录，且不能重复。排除版本无法撤回已有下载或清除缓存。
-- `versions/` 下的文件按原始字节存入 Git，不使用 Git LFS。仅使用普通文件和目录，避免符号链接、子模块、仅大小写不同的路径及 Windows 非法文件名。
+- `transforms` 是按顺序执行的文件变换，省略或设置为 `[]` 时不执行变换。各步骤的配置见代码仓库中的 `TRANSFORMS.md`。
+- `versions/` 和 `persistent/` 下的文件按原始字节存入 Git，不使用 Git LFS。仅使用普通文件和目录，避免符号链接、子模块、仅大小写不同的路径及 Windows 非法文件名。
+
+### 持久版本与文件签名
+
+[Windows 语言包](locals/星际%20Demo/text-windows/package.toml) 使用持久版本。将 `current` 设为 `"persistent"`，`exclude_versions` 设为 `[]` 或省略。文件直接放入 `persistent/`，无需版本号目录，同一包不能混用 `versions/`。
+
+```toml
+schema_version = 1
+package = "语言包 zh-CN"
+platform = "windows-x64"
+current = "persistent"
+exclude_versions = []
+
+[[transforms]]
+name = "sign"
+params = [[".txt"]]
+```
+
+构建时会用产品私钥签署全部 `.txt` 文件。签名出现在生成的清单中，内容仓库里无需放置 `.sig`。
 
 ## 本地演练
 
@@ -64,9 +84,9 @@ exclude_versions = ["0.9.0"]
 | --- | --- | --- | --- |
 | `base/` | `base` | `any` | 默认版本为 `1.1.0`，排除 `0.9.0` |
 | `text-linux/` | `语言包 zh-CN` | `linux-x64` | 中文路径 `文本/问候.txt` |
-| `text-windows/` | `语言包 zh-CN` | `windows-x64` | 与 Linux 版本共用相同内容的分块 |
+| `text-windows/` | `语言包 zh-CN` | `windows-x64` | 持久版本，与 Linux 版本共用原文分块，另生成 `文本/问候.txt.sig` |
 
-`base` 的 `1.1.0` 和 `1.0.0` 列入稳定版，`1.2.0+build.7` 和 `1.2.0-beta.1` 列入非稳定版。将 `current` 改成 `1.0.0` 即可演练回退。两个语言包均设置 `exclude_versions = []`，公开全部版本。
+`base` 的 `1.1.0` 和 `1.0.0` 列入稳定版，`1.2.0+build.7` 和 `1.2.0-beta.1` 列入非稳定版。将 `current` 改成 `1.0.0` 即可演练回退。
 
 ## 提交与正式构建
 
@@ -81,7 +101,7 @@ git commit -m "Update package versions"
 
 转到 `code/` 目录，确认 `VTL_CONTENT_DIR` 指向正确的内容仓库。运行 `npm run build` 构建，使用 `npm run verify` 复验，确认要上线时执行 `npm run deploy`。正式发布会包括 `products/` 下所有产品。
 
-已发布的版本不能替换文件。更新时新增版本目录，回退时把 `current` 改为已有且未排除的版本。两种操作都需要提交并重新发布。
+已发布的 SemVer 版本不能替换文件，切换到持久版本再切回时仍受保护。普通包更新时新增版本目录，回退时把 `current` 改为已有且未排除的版本。持久包可直接修改 `persistent/` 下的文件。更改后需要提交并重新发布。
 
 ## 备份
 

@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { generateKeyPairSync, createHash, sign, verify } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync, createHash, createVerify, sign, verify } from 'node:crypto';
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { checkSite } from '../scripts/check.mjs';
@@ -112,7 +112,7 @@ test('initialization and builds keep content repositories out of replaceable dir
   }
 });
 
-test('automatic initialization commits a buildable template without configuring Git identity', t => {
+test('automatic initialization commits a buildable template without configuring Git identity', async t => {
   const { root, code, env, init } = templateWorkspace(t);
   const content = join(root, 'content');
   const git = (...args) => execFileSync('git', args, { cwd: content, env, encoding: 'utf8' }).trim();
@@ -125,7 +125,7 @@ test('automatic initialization commits a buildable template without configuring 
   assert.deepEqual(readdirSync(join(content, 'products')), []);
   assert.ok(!existsSync(join(root, 'keys')));
   const product = '星际 Demo';
-  createKeys(join(root, 'keys', product));
+  const { publicKey } = createKeys(join(root, 'keys', product));
   const dist = join(code, '.workspace/locals/dist');
   execFileSync(binary, ['locals'], { cwd: code, env });
   const jws = JSON.parse(readFileSync(join(dist, 'products', product, 'index.json')));
@@ -134,11 +134,32 @@ test('automatic initialization commits a buildable template without configuring 
     ['base', 'any'], ['语言包 zh-CN', 'linux-x64'], ['语言包 zh-CN', 'windows-x64']
   ]);
   const base = packages[0];
+  for (const pkg of packages) {
+    assert.deepEqual(Object.keys(pkg).sort(), ['current', 'package', 'platform', 'versions']);
+  }
   assert.equal(base.current, '1.1.0');
   assert.deepEqual(base.versions.stable.map(r => r.version), ['1.1.0', '1.0.0']);
   assert.deepEqual(base.versions.unstable.map(r => r.version), ['1.2.0+build.7', '1.2.0-beta.1']);
   assert.equal(readdirSync(join(dist, 'manifests')).length, 6);
-  assert.equal(readdirSync(join(dist, 'objects')).length, 5);
+  assert.equal(readdirSync(join(dist, 'objects')).length, 6);
+  const windows = packages[2];
+  assert.equal(windows.current, 'persistent');
+  assert.deepEqual(windows.versions.unstable, []);
+  assert.deepEqual(windows.versions.stable.map(r => r.version), ['persistent']);
+  const sha = windows.versions.stable[0].manifest_sha512;
+  const manifest = JSON.parse(readFileSync(join(dist, 'manifests', sha + '.json')));
+  assert.equal(manifest.version, 'persistent');
+  assert.deepEqual(manifest.files.map(f => f.path), ['文本/问候.txt', '文本/问候.txt.sig']);
+  const signature = readFileSync(join(dist, 'objects', manifest.files[1].chunks[0].sha512 + '.bin'));
+  const input = join(content, 'locals', product, 'text-windows', 'persistent', '文本/问候.txt');
+  const verifier = createVerify('sha512');
+  for await (const chunk of createReadStream(input)) verifier.update(chunk);
+  assert.ok(verifier.verify({ key: publicKey, dsaEncoding: 'der' }, signature));
+  assert.ok(!verify('sha512', Buffer.from('changed'), { key: publicKey, dsaEncoding: 'der' }, signature));
+  assert.ok(!existsSync(input + '.sig'));
+  assert.equal(git('status', '--porcelain'), '');
+  execFileSync(binary, ['locals'], { cwd: code, env });
+  assert.deepEqual(JSON.parse(readFileSync(join(dist, 'products', product, 'index.json'))), jws);
   const head = git('rev-parse', 'HEAD');
   writeFileSync(join(content, 'README.md'), 'keep');
   init('--if-missing');

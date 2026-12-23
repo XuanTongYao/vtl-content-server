@@ -1,5 +1,9 @@
 schema_version = 1
 package = "语言包 zh-CN"
 platform = "windows-x64"
-current = "1.0.0"
+current = "persistent"
 exclude_versions = []
+
+[[transforms]]
+name = "sign"
+params = [[".txt"]]
