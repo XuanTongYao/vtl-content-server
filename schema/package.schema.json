@@ -35,9 +35,9 @@
       },
       "default": []
     },
-    "transforms": {
+    "processors": {
       "type": "array",
-      "items": { "$ref": "#/$defs/glob_transform" },
+      "items": { "$ref": "#/$defs/processor" },
       "default": []
     }
   },
@@ -50,23 +50,35 @@
     }
   },
   "$defs": {
-    "glob_transform": {
+    "processor": {
       "type": "object",
       "additionalProperties": false,
       "required": ["name", "params"],
       "properties": {
-        "name": { "enum": ["sign", "toml_to_json"] },
+        "name": { "enum": ["sign", "toml_to_json", "validate_toml"] },
         "params": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 1,
-          "items": {
-            "type": "array",
-            "minItems": 1,
-            "items": { "type": "string", "pattern": "^[^\\\\]+$" }
-          }
+          "prefixItems": [
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "pattern": "^[^\\\\]+$" }
+            },
+            { "type": "object", "additionalProperties": { "$ref": "#/$defs/sample" } }
+          ],
+          "items": false
         }
-      }
+      },
+      "if": { "properties": { "name": { "const": "validate_toml" } } },
+      "then": { "properties": { "params": { "minItems": 2 } } },
+      "else": { "properties": { "params": { "maxItems": 1 } } }
+    },
+    "sample": {
+      "minItems": 1,
+      "maxItems": 1,
+      "items": { "$ref": "#/$defs/sample" },
+      "additionalProperties": { "$ref": "#/$defs/sample" }
     },
     "version": {
       "type": "string",

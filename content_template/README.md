@@ -40,7 +40,7 @@ package = "base"
 platform = "windows-x64"
 current = "1.1.0"
 exclude_versions = ["0.9.0"]
-transforms = []
+processors = []
 ```
 
 本例会公开 `1.1.0` 和 `1.2.0-beta.1` 下的全部已提交文件，默认版本为 `1.1.0`。`0.9.0` 保留在仓库中，索引不列出该版本。
@@ -51,7 +51,7 @@ transforms = []
 - `platform` 默认值为 `"any"`，只允许小写英文字母、数字、短横线和下划线，首字符必须是字母或数字。
 - 版本目录名遵循 SemVer 2.0.0。纯 `X.Y.Z` 归入 `stable`，带预发布标识或构建元数据的版本归入 `unstable`。`current` 可以指向任一组中未被排除的完整版本号。
 - `exclude_versions` 可省略，默认公开所有版本。每项必须对应一个现有版本目录，且不能重复。排除版本无法撤回已有下载或清除缓存。
-- `transforms` 是按顺序执行的文件变换，省略或设置为 `[]` 时不执行变换。各步骤的配置见代码仓库中的 `TRANSFORMS.md`。
+- `processors` 是按顺序执行的文件处理器，省略或设置为 `[]` 时不执行处理器。各步骤的配置见代码仓库中的 `PROCESSORS.md`。
 - `versions/` 和 `persistent/` 下的文件按原始字节存入 Git，不使用 Git LFS。仅使用普通文件和目录，避免符号链接、子模块、仅大小写不同的路径及 Windows 非法文件名。
 
 ### 持久版本与文件签名
@@ -65,7 +65,7 @@ platform = "windows-x64"
 current = "persistent"
 exclude_versions = []
 
-[[transforms]]
+[[processors]]
 name = "sign"
 params = [["**/*.txt"]]
 ```

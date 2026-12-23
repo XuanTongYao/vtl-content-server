@@ -1,6 +1,7 @@
 mod buffer;
 mod sign;
 mod toml_to_json;
+mod validate_toml;
 
 use crate::{
     chunk::Cache,
@@ -43,16 +44,18 @@ fn matches_any(path: &str, patterns: &[Glob]) -> bool {
 // Tuple fields are positional arguments. Each variant declares its own types.
 #[derive(Deserialize)]
 #[serde(tag = "name", content = "params", rename_all = "snake_case")]
-pub enum Transform {
+pub enum Processor {
     Sign((Vec<Glob>,)),
     TomlToJson((Vec<Glob>,)),
+    ValidateToml((Vec<Glob>, toml::Value)),
 }
 
-impl Transform {
+impl Processor {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Sign(_) => "sign",
             Self::TomlToJson(_) => "toml_to_json",
+            Self::ValidateToml(_) => "validate_toml",
         }
     }
 }
@@ -90,6 +93,25 @@ impl Entry<'_> {
         }
     }
 
+    fn parse_toml(&self, cache: &Cache) -> Result<toml::Value> {
+        let size = match self {
+            Self::Original(data) => {
+                if let [chunk] = data.chunks.as_slice() {
+                    return toml::from_slice(&cache.read_chunk(chunk)?).context("invalid TOML");
+                }
+                data.size
+            }
+            Self::Modified(data) => data.size,
+        };
+        let mut input = Vec::new();
+        input.try_reserve_exact(size.try_into()?)?;
+        self.for_each_chunk(cache, |bytes| {
+            input.extend_from_slice(bytes);
+            Ok(())
+        })?;
+        toml::from_slice(&input).context("invalid TOML")
+    }
+
     fn digest(&self, cache: &Cache) -> Result<[u8; 64]> {
         if let Self::Original(data) = self {
             let mut digest = [0; 64];
@@ -106,14 +128,14 @@ impl Entry<'_> {
     }
 }
 
-// A transform can replace a file by deleting it and creating its successor.
+// A processor can replace a file by deleting it and creating its successor.
 // Operations stay private to this step until the next snapshot is assembled.
 enum Change<'a> {
     Create(String, Buffer<'a>),
     Delete(String),
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "reserved for transforms that move files")
+        expect(dead_code, reason = "reserved for processors that move files")
     )]
     Rename(String, String),
 }
@@ -179,7 +201,7 @@ impl<'a> Session<'a> {
     pub fn run(
         &mut self,
         originals: Vec<File>,
-        transforms: &[Transform],
+        processors: &[Processor],
         cache: &mut Cache,
         product: &str,
     ) -> Result<Vec<File>> {
@@ -187,12 +209,16 @@ impl<'a> Session<'a> {
             .into_iter()
             .map(|file| (file.path, Entry::Original(file.data)))
             .collect();
-        for transform in transforms {
-            let changes = match transform {
-                Transform::TomlToJson((patterns,)) => {
+        for processor in processors {
+            let changes = match processor {
+                Processor::ValidateToml((patterns, sample)) => {
+                    validate_toml::validate(&files, cache, patterns, sample)?;
+                    continue;
+                }
+                Processor::TomlToJson((patterns,)) => {
                     toml_to_json::convert(&files, cache, &self.available, patterns)?
                 }
-                Transform::Sign((patterns,)) => sign::sign(
+                Processor::Sign((patterns,)) => sign::sign(
                     &files,
                     cache,
                     &self.available,
@@ -202,10 +228,10 @@ impl<'a> Session<'a> {
                 )?,
             };
             if !changes.is_empty() {
-                apply(&mut files, changes).with_context(|| transform.name())?;
+                apply(&mut files, changes).with_context(|| processor.name())?;
             }
         }
-        ensure!(!files.is_empty(), "transforms removed all files");
+        ensure!(!files.is_empty(), "processors removed all files");
         files
             .into_iter()
             .map(|(path, entry)| {
@@ -260,7 +286,7 @@ mod tests {
         let dir = tempfile::tempdir_in("target")?;
         let mut cache = Cache::new(dir.path());
         let mut session = Session::new(dir.path());
-        let transforms = [Transform::Sign((vec![Glob(Pattern::new("**/*.exe")?)],))];
+        let processors = [Processor::Sign((vec![Glob(Pattern::new("**/*.exe")?)],))];
         let file = |path: &str| File {
             path: path.into(),
             data: Content {
@@ -277,7 +303,7 @@ mod tests {
             let error = session
                 .run(
                     vec![file("dir/a.exe"), file(conflict)],
-                    &transforms,
+                    &processors,
                     &mut cache,
                     "game",
                 )
@@ -285,7 +311,7 @@ mod tests {
                 .unwrap();
             assert!(format!("{error:#}").contains("dir/a.exe.sig"), "{error:#}");
         }
-        let files = session.run(vec![file("dir/a.EXE")], &transforms, &mut cache, "game")?;
+        let files = session.run(vec![file("dir/a.EXE")], &processors, &mut cache, "game")?;
         assert_eq!(files.len(), 1);
         assert_eq!(session.available.get(), MEMORY_LIMIT);
         Ok(())

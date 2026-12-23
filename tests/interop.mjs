@@ -167,7 +167,7 @@ test('automatic initialization commits a buildable template without configuring 
   assert.equal(readFileSync(join(content, 'README.md'), 'utf8'), 'keep');
 });
 
-test('toml_to_json and sign operate on the files present at each step', t => {
+test('validate_toml, toml_to_json and sign operate on the files present at each step', t => {
   const { root, code, env } = templateWorkspace(t);
   const content = join(root, 'content');
   execFileSync('git', ['init', '-q', '-b', 'main', content], { env });
@@ -178,13 +178,14 @@ test('toml_to_json and sign operate on the files present at each step', t => {
   mkdirSync(dir, { recursive: true });
   const source = '[menu]\nstart = "开始"\nenabled = true\n';
   writeFileSync(join(dir, 'menu.toml'), source);
-  const convert = '[[transforms]]\nname="toml_to_json"\nparams=[["**/*.toml", "config/**/*.toml"]]';
-  const signFiles = '[[transforms]]\nname="sign"\nparams=[["config/**/*.json", "config/**/*.toml"]]';
+  const validate = '[[processors]]\nname="validate_toml"\nparams=[["**/*.toml"], {menu={enabled=false,start=""}}]';
+  const convert = '[[processors]]\nname="toml_to_json"\nparams=[["**/*.toml", "config/**/*.toml"]]';
+  const signFiles = '[[processors]]\nname="sign"\nparams=[["config/**/*.json", "config/**/*.toml"]]';
   const dist = join(code, '.workspace/locals/dist');
   const json = '{"menu":{"enabled":true,"start":"开始"}}';
   for (const [steps, ext, signed] of [
-    [[convert, signFiles], 'json', json],
-    [[signFiles, convert], 'toml', source]
+    [[validate, convert, signFiles], 'json', json],
+    [[signFiles, validate, convert], 'toml', source]
   ]) {
     writeFileSync(join(unit, 'package.toml'),
       'schema_version=1\npackage="menu"\ncurrent="persistent"\n' + steps.join('\n'));

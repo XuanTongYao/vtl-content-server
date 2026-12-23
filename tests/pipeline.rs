@@ -491,7 +491,7 @@ fn persistent_updates_do_not_erase_semver_history() {
 #[test]
 fn sign_matches_version_relative_globs_once_and_preserves_release_history() {
     let repo = Repo::new();
-    let sign = "[[transforms]]\nname='sign'\nparams=[['**/*.pck', 'a/*', '*.tar.gz', '*.gz', '**/*.sig', '.dll', 'LICENSE', '插件/?.dll']]";
+    let sign = "[[processors]]\nname='sign'\nparams=[['**/*.pck', 'a/*', '*.tar.gz', '*.gz', '**/*.sig', '.dll', 'LICENSE', '插件/?.dll']]";
     repo.config("game/pkg", "1.0.0", sign);
     for path in [
         ".dll",
@@ -560,11 +560,170 @@ fn sign_matches_version_relative_globs_once_and_preserves_release_history() {
 }
 
 #[test]
+fn validate_toml_preserves_bytes_and_checks_every_included_version() {
+    let repo = Repo::new();
+    let source = "# original\r\n[[mods]]\r\nid = 'a'\r\ntags = ['x', 'y']\r\n[[mods]]\r\nid = 'b'\r\ntags = []\r\n";
+    let path = "game/pkg/versions/1.0.0/data/list.toml";
+    let check = r#"
+exclude_versions = ["0.9.0"]
+[[processors]]
+name = "validate_toml"
+params = [["data/*", "data/list.toml"], { mods = [{ id = "", tags = [""] }] }]
+"#;
+    repo.put(path, source);
+    repo.put("game/pkg/versions/0.9.0/data/list.toml", "invalid");
+    for file in [
+        "other.toml",
+        "data/other.TOML",
+        "data/file.bin",
+        "data/nested/skip.toml",
+    ] {
+        repo.put(&format!("game/pkg/versions/1.0.0/{file}"), "invalid");
+    }
+    let beta = "game/pkg/versions/1.1.0-beta.1/data/list.toml";
+    repo.put(beta, "mods=[]");
+    repo.config("game/pkg", "1.0.0", "exclude_versions=['0.9.0']");
+    repo.commit();
+    repo.publish();
+    let original = repo.index();
+    repo.config("game/pkg", "1.0.0", check);
+    repo.commit();
+    repo.publish();
+    assert_eq!(repo.index(), original);
+    assert!(repo.git(&["status", "--porcelain"]).is_empty());
+    repo.put(beta, "mods=[{tags=[],id='ok'}, {id=9,tags=[]}]");
+    repo.commit();
+    let out = repo.run(&["prepare"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    for part in [
+        "game/base/any/1.1.0-beta.1",
+        "validate_toml data/list.toml",
+        r#"$["mods"][1]["id"]: expected string, got integer"#,
+    ] {
+        assert!(err.contains(part), "{err}");
+    }
+    assert_eq!(repo.index(), original);
+    assert!(
+        !repo
+            .git(&["show-ref", "--head"])
+            .contains("refs/vtl/pending")
+    );
+}
+
+#[test]
+fn validate_toml_observes_processor_order() {
+    let repo = Repo::new();
+    let unit = repo.0.path().join("content/locals/game/base");
+    let config = |steps: &str| {
+        write(
+            unit.join("package.toml"),
+            format!("schema_version=1\npackage='base'\ncurrent='persistent'\n{steps}\n"),
+        );
+    };
+    let check = "[[processors]]\nname='validate_toml'\nparams=[['list.toml'],{id=0}]";
+    let convert = "[[processors]]\nname='toml_to_json'\nparams=[['list.toml']]";
+    let source = unit.join("persistent/list.toml");
+    write(&source, "id='a'");
+    config(&format!("{convert}\n{check}"));
+    success(repo.run(&["locals"]));
+    let index = repo
+        .0
+        .path()
+        .join("code/.workspace/locals/dist/products/game/index.json");
+    let saved = fs::read(&index).unwrap();
+    config(&format!("{check}\n{convert}"));
+    repo.fails("locals", "expected integer, got string");
+    assert_eq!(fs::read(&index).unwrap(), saved);
+    assert_eq!(fs::read(source).unwrap(), b"id='a'");
+}
+
+#[test]
+fn validate_toml_distinguishes_types_and_rejects_invalid_samples_even_without_matches() {
+    let repo = Repo::new();
+    let unit = repo.0.path().join("content/locals/game/base");
+    let config = |extra: &str| {
+        write(
+            unit.join("package.toml"),
+            format!("schema_version=1\npackage='base'\ncurrent='persistent'\n{extra}\n"),
+        );
+    };
+    let step = |params: &str| format!("[[processors]]\nname='validate_toml'\nparams={params}");
+    let path = unit.join("persistent/配置.toml");
+    write(&path, "bad syntax");
+    for params in [
+        "[['none']]",
+        "[[],{}]",
+        "[['none'],0]",
+        "[['none'],{},{}]",
+        "[['none'],{x=[]}]",
+        "[['none'],{x=[{y=[1,2]}]}]",
+        "[['none'],{x=[[1],[2]]}]",
+    ] {
+        config(&step(params));
+        repo.fails("locals", "schema /processors");
+    }
+    config(&step("[['none'],2000-01-01]"));
+    repo.fails("locals", "format table");
+    let none = step("[['none'],{}]");
+    config(&none);
+    success(repo.run(&["locals"]));
+    config(&format!("{none}\n{none}"));
+    repo.fails("locals", "duplicate processor validate_toml");
+    config(&step("[['*.toml'],{x=0}]"));
+    repo.fails("locals", "invalid TOML");
+    write(&path, [0xff]);
+    repo.fails("locals", "invalid TOML");
+    for (sample, value, error) in [
+        ("{x=0}", "X=1", "missing key"),
+        ("{x={}}", "x={extra=''}", "unexpected key"),
+        ("{x=0}", "x=1.0", "expected integer, got float"),
+        ("{x=0.0}", "x=1", "expected float, got integer"),
+        ("{x=false}", "x='true'", "expected boolean, got string"),
+        ("{x=[{}]}", "[x]", "expected array, got table"),
+        ("{x={}}", "[[x]]", "expected table, got array"),
+        ("{x=[[0]]}", "x=[[],[1,false]]", r#"$["x"][1][1]"#),
+        (
+            "{x=[{id=''}]}",
+            "x=[{id='a'},{}]",
+            r#"$["x"][1]["id"]: missing key"#,
+        ),
+        (
+            "{x=2000-01-01}",
+            "x='2000-01-01'",
+            "expected local date, got string",
+        ),
+        (
+            "{x=12:30:00}",
+            "x=2000-01-01",
+            "expected local time, got local date",
+        ),
+        (
+            "{x=2000-01-01T12:30:00}",
+            "x=2000-01-01T12:30:00Z",
+            "expected local datetime, got offset datetime",
+        ),
+    ] {
+        config(&step(&format!("[['*.toml'],{sample}]")));
+        write(&path, value);
+        repo.fails("locals", error);
+    }
+    config(&step(
+        "[['*.toml'], {n=[nan], d=2000-01-01, t=01:02:03, local=2000-01-01T01:02:03, utc=2000-01-01T01:02:03Z, nested={a=[[0]]}}]",
+    ));
+    write(
+        &path,
+        "n=[nan,+inf,-inf,2.5]\nt=05:06:07\nd=2026-01-02\nlocal=2026-01-02T05:06:07\nutc=2026-01-02T05:06:07+08:00\n[nested]\na=[[],[1,2]]",
+    );
+    success(repo.run(&["locals"]));
+}
+
+#[test]
 fn toml_to_json_matches_version_relative_paths_and_preserves_release_history() {
     let repo = Repo::new();
     let configure = |pattern: &str| {
         repo.config("game/pkg", "1.0.0", &format!(
-            "exclude_versions=['0.9.0']\n[[transforms]]\nname='toml_to_json'\nparams=[['{pattern}']]"
+            "exclude_versions=['0.9.0']\n[[processors]]\nname='toml_to_json'\nparams=[['{pattern}']]"
         ));
         repo.commit();
     };
@@ -634,7 +793,7 @@ fn toml_to_json_rejects_bad_config_input_and_collisions_without_replacing_dist()
         write(
             unit.join("package.toml"),
             format!(
-                "schema_version=1\npackage='base'\ncurrent='persistent'\n[[transforms]]\nname='toml_to_json'\nparams={params}\n"
+                "schema_version=1\npackage='base'\ncurrent='persistent'\n[[processors]]\nname='toml_to_json'\nparams={params}\n"
             ),
         );
     };
@@ -657,7 +816,7 @@ fn toml_to_json_rejects_bad_config_input_and_collisions_without_replacing_dist()
         r"[['dir\*.toml']]",
     ] {
         config(params);
-        repo.fails("locals", "schema /transforms");
+        repo.fails("locals", "schema /processors");
     }
     for pattern in ["bad**", "**a", "***", "dir/["] {
         config(&format!("[['*.toml', '{pattern}']]"));
@@ -692,7 +851,7 @@ fn enabling_sign_requires_excluding_already_published_versions() {
     repo.commit();
     repo.publish();
     let original = repo.index();
-    let sign = "[[transforms]]\nname='sign'\nparams=[['**/*.pck']]";
+    let sign = "[[processors]]\nname='sign'\nparams=[['**/*.pck']]";
     repo.config(unit, "2.0.0", sign);
     repo.put("game/base/versions/2.0.0/game.pck", "updated");
     repo.commit();
@@ -711,7 +870,7 @@ fn enabling_sign_requires_excluding_already_published_versions() {
 }
 
 #[test]
-fn transform_errors_and_persistent_layout_are_checked_before_publication() {
+fn processor_errors_and_persistent_layout_are_checked_before_publication() {
     let repo = Repo::new();
     let unit = repo.0.path().join("content/locals/game/base");
     let config = |current: &str, extra: &str| {
@@ -745,23 +904,23 @@ fn transform_errors_and_persistent_layout_are_checked_before_publication() {
     ] {
         config(
             "persistent",
-            &format!("[[transforms]]\nname='sign'\nparams={params}"),
+            &format!("[[processors]]\nname='sign'\nparams={params}"),
         );
-        repo.fails("locals", "schema /transforms");
+        repo.fails("locals", "schema /processors");
     }
     config(
         "persistent",
-        "[[transforms]]\nname='sign'\nparams=[['*.pck', 'dir/**.dll']]",
+        "[[processors]]\nname='sign'\nparams=[['*.pck', 'dir/**.dll']]",
     );
     repo.fails("locals", "invalid glob \"dir/**.dll\"");
-    let sign = "[[transforms]]\nname='sign'\nparams=[['**/*.pck']]";
+    let sign = "[[processors]]\nname='sign'\nparams=[['**/*.pck']]";
     config("persistent", &sign.replace("sign", "unknown"));
-    repo.fails("locals", "schema /transforms");
+    repo.fails("locals", "schema /processors");
     config(
         "persistent",
         &format!("{sign}\n{}", sign.replace(".pck", ".dll")),
     );
-    repo.fails("locals", "duplicate transform");
+    repo.fails("locals", "duplicate processor");
     config("persistent", sign);
     let conflict = unit.join("persistent/a.pck.sig");
     write(&conflict, "original");
@@ -845,6 +1004,13 @@ fn rejects_bad_input_before_replacing_dist() {
     let saved = repo.raw("products/game/index.json");
     for (current, extra, msg) in [
         ("1.0.0", "channel='stable'", "schema"),
+        ("1.0.0", "transforms=[]", "transforms"),
+        (
+            "1.0.0",
+            "[[transforms]]\nname='sign'\nparams=[['**/*.pck']]",
+            "transforms",
+        ),
+        ("1.0.0", "processors=[]\ntransforms=[]", "transforms"),
         ("1.0.0", "platform=10", "schema"),
         ("1.0.0", "exclude_versions=['1.0.0']", "excluded"),
         ("1.0.0", "exclude_versions=['0.9.0']", "unknown excluded"),

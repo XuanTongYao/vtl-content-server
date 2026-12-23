@@ -3,25 +3,6 @@ use anyhow::{Context, Result, ensure};
 use std::io::{BufWriter, IntoInnerError};
 use toml::Value;
 
-fn parse(file: &Entry, cache: &Cache) -> Result<Value> {
-    let size = match file {
-        Entry::Original(data) => {
-            if let [chunk] = data.chunks.as_slice() {
-                return toml::from_slice(&cache.read_chunk(chunk)?).context("invalid TOML");
-            }
-            data.size
-        }
-        Entry::Modified(data) => data.size,
-    };
-    let mut input = Vec::new();
-    input.try_reserve_exact(size.try_into()?)?;
-    file.for_each_chunk(cache, |bytes| {
-        input.extend_from_slice(bytes);
-        Ok(())
-    })?;
-    toml::from_slice(&input).context("invalid TOML")
-}
-
 // TOML serializes datetimes as tagged values. JSON needs strings, and
 // serde_json would silently turn non-finite floats into null.
 fn normalize(value: &mut Value) -> Result<()> {
@@ -36,7 +17,7 @@ fn normalize(value: &mut Value) -> Result<()> {
 }
 
 fn json<'a>(file: &Entry, cache: &Cache, available: &'a Cell<usize>) -> Result<Buffer<'a>> {
-    let mut value = parse(file, cache)?;
+    let mut value = file.parse_toml(cache)?;
     normalize(&mut value)?;
     let mut writer = BufWriter::new(Buffer::empty(available));
     serde_json::to_writer(&mut writer, &value)?;

@@ -25,7 +25,7 @@ vtl-content-server/
 - `private.pem` 是未加密的 PKCS#8 PEM 私钥。限制读取权限并单独备份，切勿提交到 Git 或上传到站点。
 - `public.pem` 是对应的 SPKI PEM 公钥。演练和正式产品请使用不同的产品 ID 和密钥对。
 
-构建命令不会生成密钥。演练时每个产品都需要两个文件。正式构建始终需要公钥。生成新的索引签名或使用 [`sign` 文件变换](TRANSFORMS.md#sign) 签署文件时还需要私钥。
+构建命令不会生成密钥。演练时每个产品都需要两个文件。正式构建始终需要公钥。生成新的索引签名或使用 [`sign` 文件处理器](PROCESSORS.md#sign) 签署文件时还需要私钥。
 
 密钥根目录由 `VTL_KEYS_DIR` 指定，未设置或为空时使用 `../keys/`。相对路径从 `code/` 解析。若在 PowerShell 执行 `$env:VTL_KEYS_DIR = 'D:\VTL-Keys'`，则 `星际 Demo` 的密钥应放在 `D:\VTL-Keys\星际 Demo\`。
 
@@ -113,7 +113,7 @@ package = "base"
 platform = "windows-x64"
 current = "1.1.0"
 exclude_versions = ["0.9.0"]
-transforms = []
+processors = []
 ```
 
 上例会发布 `1.1.0` 和 `1.2.0-beta.1`，默认版本为 `1.1.0`。`0.9.0` 保留在仓库中，索引不列出该版本。
@@ -127,7 +127,7 @@ transforms = []
 | `platform` | 默认 `"any"` | 平台 ID |
 | `current` | 必填 | 未被排除的完整版本号，或小写的 `"persistent"` |
 | `exclude_versions` | 默认 `[]` | 从索引中排除的版本，每项必须有对应目录且不能重复。持久包只允许空数组 |
-| `transforms` | 默认 `[]` | 按声明顺序执行的[文件变换](TRANSFORMS.md)，可将 [TOML 转为 JSON](TRANSFORMS.md#toml_to_json)，再对输出文件[签名](TRANSFORMS.md#sign) |
+| `processors` | 默认 `[]` | 按声明顺序执行的[文件处理器](PROCESSORS.md)，可[校验 TOML 结构](PROCESSORS.md#validate_toml)、[转换为 JSON](PROCESSORS.md#toml_to_json) 和[签名](PROCESSORS.md#sign) |
 
 产品名和包名支持 Unicode，保留原文和大小写。名称不能为空或只包含空白字符。
 
@@ -155,12 +155,12 @@ platform = "windows-x64"
 current = "persistent"
 exclude_versions = []
 
-[[transforms]]
+[[processors]]
 name = "sign"
 params = [["**/*.txt"]]
 ```
 
-`persistent/` 至少要有一个普通文件。`exclude_versions` 可以省略。`sign` 使用[相对版本根目录的 glob 模式](TRANSFORMS.md#glob-匹配规则)。`**/*.txt` 匹配所有层级的 `.txt` 文件，`*.txt` 只匹配根目录。上例的清单包含 `文本/问候.txt` 和 `文本/问候.txt.sig`，原始内容目录只保留前者。
+`persistent/` 至少要有一个普通文件。`exclude_versions` 可以省略。`sign` 使用[相对版本根目录的 glob 模式](PROCESSORS.md#glob-匹配规则)。`**/*.txt` 匹配所有层级的 `.txt` 文件，`*.txt` 只匹配根目录。上例的清单包含 `文本/问候.txt` 和 `文本/问候.txt.sig`，原始内容目录只保留前者。
 
 正式构建读取 Git 中的原始字节。请确保内容仓库的 `.gitattributes` 包含[模板](content_template/.gitattributes)中的 `**/versions/**` 和 `**/persistent/**` 规则，避免提交时转换换行或应用文件过滤器。
 
@@ -371,4 +371,4 @@ npm test
 cargo +stable test --release --locked -- --ignored --nocapture
 ```
 
-常规测试包含临时 Git 仓库、Node.js 索引及文件验签、持久版本更新和回环 HTTP 请求。最后一条命令额外测试 1 GiB 变换缓冲区、超过 4 GiB 的流以及 Git 大文件提交。请预留 1 GiB 以上可用内存和至少 5 GiB 临时空间。所有测试均无需正式私钥或 Cloudflare 登录。
+常规测试包含临时 Git 仓库、Node.js 索引及文件验签、持久版本更新和回环 HTTP 请求。最后一条命令额外测试 1 GiB 处理器缓冲区、超过 4 GiB 的流以及 Git 大文件提交。请预留 1 GiB 以上可用内存和至少 5 GiB 临时空间。所有测试均无需正式私钥或 Cloudflare 登录。

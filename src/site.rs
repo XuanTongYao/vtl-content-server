@@ -2,9 +2,10 @@ use crate::{
     chunk::Cache,
     ledger::{self, Ledger, PENDING, RELEASES},
     manifest::*,
+    processors,
     signing::{Jws, ProductKey},
     source::{self, Blobs},
-    transforms, verify,
+    verify,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -101,7 +102,7 @@ fn build(op: &str, keys: &Path) -> Result<()> {
         Cache::load(work)?
     };
     let mut products = BTreeMap::<String, Vec<Package>>::new();
-    let mut transforms = transforms::Session::new(keys);
+    let mut processors = processors::Session::new(keys);
     for (variant, input) in inputs {
         let mut versions = Versions::default();
         for snapshot in input.versions {
@@ -112,9 +113,9 @@ fn build(op: &str, keys: &Path) -> Result<()> {
                     .with_context(|| format!("{}: {path}", variant.key(&snapshot.version)))?;
                 files.push(File { path, data });
             }
-            if !input.transforms.is_empty() {
-                files = transforms
-                    .run(files, &input.transforms, &mut cache, &variant.product)
+            if !input.processors.is_empty() {
+                files = processors
+                    .run(files, &input.processors, &mut cache, &variant.product)
                     .with_context(|| variant.key(&snapshot.version))?;
             }
             for file in &files {

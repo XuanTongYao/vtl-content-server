@@ -3,4 +3,4 @@ package = "语言包 zh-CN"
 platform = "linux-x64"
 current = "1.0.0"
 exclude_versions = []
-transforms = []
+processors = []

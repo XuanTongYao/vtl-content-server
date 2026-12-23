@@ -30,7 +30,7 @@ impl<'a> Buffer<'a> {
             .reserve_exact(size.min(available.get() as u64) as usize);
         ensure!(
             io::copy(&mut input.take(size), &mut data)? == size,
-            "short transform output"
+            "short processor output"
         );
         Ok(data)
     }

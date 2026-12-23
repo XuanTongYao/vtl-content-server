@@ -1,6 +1,6 @@
 use crate::{
     manifest::{PERSISTENT, Variant, compare, stable},
-    transforms::Transform,
+    processors::Processor,
 };
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
@@ -221,7 +221,7 @@ struct Config {
     #[serde(default)]
     exclude_versions: Vec<String>,
     #[serde(default)]
-    transforms: Vec<Transform>,
+    processors: Vec<Processor>,
 }
 
 type Files = BTreeMap<String, String>;
@@ -236,7 +236,7 @@ struct Folder {
 pub struct Input {
     pub current: String,
     pub versions: Vec<Snapshot>,
-    pub transforms: Vec<Transform>,
+    pub processors: Vec<Processor>,
 }
 
 pub struct Snapshot {
@@ -424,16 +424,23 @@ pub fn snapshot(blobs: &mut Blobs) -> Result<BTreeMap<Variant, Input>> {
                 if let Err(error) = validator.validate(&value) {
                     bail!("schema {}: {error}", error.instance_path());
                 }
-                Ok(serde_json::from_value(value)?)
+                // Decode from TOML itself so format samples keep dates and non-finite floats.
+                Ok(toml::from_str(&raw)?)
             })
             .with_context(|| path.clone())?;
         check_package(&cfg.package).with_context(|| path.clone())?;
-        let mut transforms = HashSet::new();
-        for transform in &cfg.transforms {
+        let mut processors = HashSet::new();
+        for processor in &cfg.processors {
+            if let Processor::ValidateToml((_, sample)) = processor {
+                ensure!(
+                    sample.is_table(),
+                    "{path}: validate_toml requires a format table"
+                );
+            }
             ensure!(
-                transforms.insert(transform.name()),
-                "{path}: duplicate transform {}",
-                transform.name()
+                processors.insert(processor.name()),
+                "{path}: duplicate processor {}",
+                processor.name()
             );
         }
         let versions = folder
@@ -451,7 +458,7 @@ pub fn snapshot(blobs: &mut Blobs) -> Result<BTreeMap<Variant, Input>> {
                     Input {
                         current: cfg.current,
                         versions,
-                        transforms: cfg.transforms,
+                        processors: cfg.processors,
                     }
                 )
                 .is_none(),
