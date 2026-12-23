@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use std::{
     cell::Cell,
     fs::File,
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
 };
 
 // All modified files in a version draw from one budget. A file retains its
@@ -15,27 +15,23 @@ pub(super) struct Buffer<'a> {
 }
 
 impl<'a> Buffer<'a> {
-    pub fn new(available: &'a Cell<usize>, input: &mut dyn Read, size: u64) -> Result<Self> {
-        let len = size.min(available.get() as u64) as usize;
-        let memory = vec![0; len];
-        available.set(available.get() - len);
-        let mut data = Self {
+    pub fn empty(available: &'a Cell<usize>) -> Self {
+        Self {
             available,
-            memory,
+            memory: Vec::new(),
             spill: None,
-            size,
-        };
-        input.read_exact(&mut data.memory)?;
-        let extra = size - len as u64;
-        if extra > 0 {
-            // Anonymous on Unix and delete-on-close on Windows.
-            let mut spill = tempfile::tempfile()?;
-            ensure!(
-                io::copy(&mut input.take(extra), &mut spill)? == extra,
-                "short transform output"
-            );
-            data.spill = Some(spill);
+            size: 0,
         }
+    }
+
+    pub fn new(available: &'a Cell<usize>, input: &mut dyn Read, size: u64) -> Result<Self> {
+        let mut data = Self::empty(available);
+        data.memory
+            .reserve_exact(size.min(available.get() as u64) as usize);
+        ensure!(
+            io::copy(&mut input.take(size), &mut data)? == size,
+            "short transform output"
+        );
         Ok(data)
     }
 
@@ -47,6 +43,31 @@ impl<'a> Buffer<'a> {
         } else {
             consume(&mut memory)
         }
+    }
+}
+
+impl Write for Buffer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = if let Some(spill) = &mut self.spill {
+            spill.write(bytes)?
+        } else if self.available.get() > 0 || bytes.is_empty() {
+            let n = self.available.get().min(bytes.len());
+            self.memory.extend_from_slice(&bytes[..n]);
+            self.available.set(self.available.get() - n);
+            n
+        } else {
+            // Anonymous on Unix and delete-on-close on Windows.
+            self.spill.insert(tempfile::tempfile()?).write(bytes)?
+        };
+        self.size += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(spill) = &mut self.spill {
+            spill.flush()?;
+        }
+        Ok(())
     }
 }
 

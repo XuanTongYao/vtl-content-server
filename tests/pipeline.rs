@@ -536,6 +536,130 @@ fn sign_obeys_suffixes_snapshots_and_immutable_releases() {
 }
 
 #[test]
+fn toml_to_json_matches_version_relative_paths_and_preserves_release_history() {
+    let repo = Repo::new();
+    let configure = |pattern: &str| {
+        repo.config("game/pkg", "1.0.0", &format!(
+            "exclude_versions=['0.9.0']\n[[transforms]]\nname='toml_to_json'\nparams=[['{pattern}']]"
+        ));
+        repo.commit();
+    };
+    repo.put("game/pkg/versions/0.9.0/invalid.toml", "broken");
+    for (name, data) in [
+        (".hidden.toml", "# empty"),
+        ("cfg.TOML", "unchanged"),
+        ("cfg.txt", "unchanged"),
+        ("dir/ui.zh.toml", "title='你好'"),
+        (
+            "root.toml",
+            "enabled=true\n[[events]]\ndates=[2026-01-02, 12:34:56, 2026-01-02T12:34:56Z]\nvalues=[1,-2,3.5]",
+        ),
+    ] {
+        repo.put(&format!("game/pkg/versions/1.0.0/{name}"), data);
+    }
+    let manifest = || {
+        let index = repo.index();
+        let sha = index["packages"][0]["versions"]["stable"][0]["manifest_sha512"]
+            .as_str()
+            .unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&repo.raw(&format!("manifests/{sha}.json"))).unwrap();
+        manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let sha = f["chunks"][0]["sha512"].as_str().unwrap();
+                (
+                    f["path"].as_str().unwrap().to_owned(),
+                    String::from_utf8(repo.raw(&format!("objects/{sha}.bin"))).unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    configure("*.toml");
+    success(repo.run(&["build"]));
+    let mut expected = manifest();
+    assert_eq!(expected.len(), 5);
+    assert_eq!(expected[".hidden.json"], "{}");
+    assert_eq!(expected["cfg.TOML"], "unchanged");
+    assert_eq!(expected["cfg.txt"], "unchanged");
+    assert_eq!(expected.remove("dir/ui.zh.toml").unwrap(), "title='你好'");
+    assert_eq!(
+        expected["root.json"],
+        r#"{"enabled":true,"events":[{"dates":["2026-01-02","12:34:56","2026-01-02T12:34:56Z"],"values":[1,-2,3.5]}]}"#
+    );
+    expected.insert("dir/ui.zh.json".into(), r#"{"title":"你好"}"#.into());
+    configure("**/*.toml");
+    repo.publish();
+    assert_eq!(manifest(), expected);
+    configure("**/*");
+    repo.publish();
+    assert_eq!(manifest(), expected);
+    assert!(repo.git(&["status", "--porcelain"]).is_empty());
+    configure("missing/*.toml");
+    repo.fails("build", "immutable published version");
+    assert_eq!(manifest(), expected);
+}
+
+#[test]
+fn toml_to_json_rejects_bad_config_input_and_collisions_without_replacing_dist() {
+    let repo = Repo::new();
+    let unit = repo.0.path().join("content/locals/game/base");
+    let config = |params: &str| {
+        write(
+            unit.join("package.toml"),
+            format!(
+                "schema_version=1\npackage='base'\ncurrent='persistent'\n[[transforms]]\nname='toml_to_json'\nparams={params}\n"
+            ),
+        );
+    };
+    let path = unit.join("persistent/menu.toml");
+    write(&path, "enabled=true");
+    config("[['**/*.toml']]");
+    success(repo.run(&["locals"]));
+    let index = repo
+        .0
+        .path()
+        .join("code/.workspace/locals/dist/products/game/index.json");
+    let published = fs::read(&index).unwrap();
+    for params in [
+        "[]",
+        "[[]]",
+        "['*']",
+        "[['']]",
+        "[['*', 1]]",
+        "[['a'],['b']]",
+        r"[['dir\*.toml']]",
+    ] {
+        config(params);
+        repo.fails("locals", "schema /transforms");
+    }
+    for pattern in ["bad**", "**a", "***", "dir/["] {
+        config(&format!("[['*.toml', '{pattern}']]"));
+        repo.fails("locals", &format!("invalid glob \"{pattern}\""));
+    }
+    config("[['**/*.toml']]");
+    for bytes in [b"x = [".as_slice(), &[0xff]] {
+        write(&path, bytes);
+        repo.fails("locals", "menu.toml");
+    }
+    for float in ["nan", "+inf", "-inf"] {
+        write(&path, format!("nested = [{{ x = {float} }}]"));
+        repo.fails("locals", "non-finite float");
+    }
+    write(&path, "enabled=true");
+    for target in ["menu.json", "menu.JSON", "menu.json/child"] {
+        let conflict = unit.join("persistent").join(target);
+        write(&conflict, "keep");
+        repo.fails("locals", "menu.json");
+        assert_eq!(fs::read(&conflict).unwrap(), b"keep");
+        fs::remove_file(conflict).unwrap();
+    }
+    assert_eq!(fs::read(index).unwrap(), published);
+}
+
+#[test]
 fn enabling_sign_requires_excluding_already_published_versions() {
     let repo = Repo::new();
     let unit = "game/base";

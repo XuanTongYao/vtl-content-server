@@ -9,6 +9,7 @@ anyhow = "1"
 base16ct = { version = "1", features = ["alloc"] }
 base64 = "0.22"
 fastcdc = "5"
+glob = "0.3.4"
 jsonschema = { version = "0.37", default-features = false }
 p521 = { version = "0.14.1", features = ["ecdsa", "pem"] }
 semver = "1"

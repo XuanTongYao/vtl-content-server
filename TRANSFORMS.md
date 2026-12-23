@@ -22,11 +22,64 @@ params = [[".pck", ".dll"]]
 - 每步开始时会收到该版本的完整文件列表，路径相对于版本根目录，以 `/` 分隔。各步骤按声明顺序执行。一步完成后，新增、删除、重命名和改写的结果才会对下一步可见。
 - 最终文件列表进入版本清单，原始内容仓库保持不变。构建期间新增或改写的文件共享 1 GiB 内存额度，单个文件超过剩余额度时只将超出部分写入临时文件。释放文件或完成版本处理后额度可复用。临时文件由系统在句柄关闭或进程退出时回收。最终站点及分块缓存仍正常写入磁盘。
 
+## toml_to_json
+
+将匹配的 UTF-8 TOML 文件替换为同目录、同名的 JSON 文件。只替换末尾的小写 `.toml`，保留其他文件。下面的配置转换版本根目录和 `config/` 下各层的 TOML 文件，然后签署所有 `.json` 文件。
+
+```toml
+[[transforms]]
+name = "toml_to_json"
+params = [["*.toml", "config/**/*.toml"]]
+
+[[transforms]]
+name = "sign"
+params = [[".json"]]
+```
+
+假设原始文件 `config/界面/menu.toml` 包含以下菜单配置。
+
+```toml
+[menu]
+start = "开始"
+enabled = true
+```
+
+清单中会出现 `config/界面/menu.json` 和 `config/界面/menu.json.sig`。原来的 `menu.toml` 只保留在内容仓库。签名覆盖以下紧凑 UTF-8 JSON 字节，不含末尾换行。
+
+```json
+{"menu":{"enabled":true,"start":"开始"}}
+```
+
+如果先用 `sign` 签署 `.toml` 再转换，清单会保留 `menu.toml.sig`。它只能验证原始 TOML 字节。要验证下载的 JSON，请按上例先转换再签名。
+
+表转为对象，表数组转为对象数组，日期、时间和日期时间转为字符串。注释与排版不保留。无效 TOML、无效 UTF-8、NaN 和正负无穷会使构建失败。目标路径已存在文件或目录时也会失败，包括仅大小写不同的冲突。
+
+构建器一次解析一个完整的 TOML 文件。解析所需的内存独立于变换输出共享的 1 GiB 额度。
+
+### glob 匹配规则
+
+`params` 只接收一个非空字符串数组。任一模式匹配即可，同一文件只转换一次，没有匹配则跳过。模式匹配相对于版本根目录的完整路径，不写 `versions/1.0.0/`、`persistent/` 或 `./` 前缀。路径分隔符统一为 `/`，不接受反斜杠。
+
+| 模式 | 匹配范围 |
+| --- | --- |
+| `*.toml` | 仅根目录，包括 `.local.toml` |
+| `config/*.toml` | `config/ui.toml`，不包含 `config/en/ui.toml` |
+| `config/**/*.toml` | `config/` 及其所有子目录 |
+| `**/*.toml` | 根目录和任意层级的子目录 |
+| `lang/??.toml` | `lang/` 下文件名主体恰好有两个字符的文件 |
+| `level[0-9].toml` | `level0.toml` 到 `level9.toml` |
+
+构建器使用 [rust-lang/glob 的 Pattern](https://docs.rs/glob/0.3.4/glob/struct.Pattern.html)，开启 [`require_literal_separator`](https://docs.rs/glob/0.3.4/glob/struct.MatchOptions.html)。匹配区分大小写，通配符可匹配点开头的名称。
+
+- `*` 匹配零个或多个字符，`?` 匹配一个字符，`[abc]` 匹配集合中的一个字符，`[!abc]` 匹配集合外的一个字符。它们都不能跨越 `/`。
+- `**/` 匹配零层或多层目录。`**` 必须独占一个路径段。`a**`、`**.toml`、`***` 以及未闭合的 `[` 都会导致配置报错。
+- 方括号也可匹配字面字符，例如 `[[]ui[]].toml` 匹配 `[ui].toml`。不支持 `{a,b}` 展开、行首 `!` 排除或正则表达式。需要多个范围时请分开列出模式。
+
 ## sign
 
 为匹配后缀的文件生成分离式签名，保留原文件。签名文件位于同一目录，在原文件全名后追加 `.sig`。
 
-| 输入路径 | 使用上面配置的结果 |
+| 输入路径 | 使用 `params = [[".pck", ".dll"]]` 的结果 |
 | --- | --- |
 | `data/game.pck` | 新增 `data/game.pck.sig` |
 | `插件/audio.dll` | 新增 `插件/audio.dll.sig` |
@@ -56,6 +109,6 @@ if (!valid) throw new Error('Signature verification failed');
 console.log('Verified', path);
 ```
 
-### 发布约束
+## 发布约束
 
-启用、关闭或调整 `sign` 可能改变已发布版本的清单。普通包必须保留已发布 SemVer 版本的原清单。若变换会改变旧版本，请在 `exclude_versions` 中排除受影响的版本并发布新版本，或另建包。持久包可以在 `persistent` 版本名下更新文件和签名。
+启用、关闭、调整或重排变换可能改变已发布版本的清单。普通包必须保留已发布 SemVer 版本的原清单。若变换会改变旧版本，请在 `exclude_versions` 中排除受影响的版本并发布新版本，或另建包。持久包可以在 `persistent` 版本名下更新文件和签名。

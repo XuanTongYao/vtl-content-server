@@ -127,7 +127,7 @@ transforms = []
 | `platform` | 默认 `"any"` | 平台 ID |
 | `current` | 必填 | 未被排除的完整版本号，或小写的 `"persistent"` |
 | `exclude_versions` | 默认 `[]` | 从索引中排除的版本，每项必须有对应目录且不能重复。持久包只允许空数组 |
-| `transforms` | 默认 `[]` | 按声明顺序执行的[文件变换](TRANSFORMS.md)，可为指定后缀的文件生成 `.sig` |
+| `transforms` | 默认 `[]` | 按声明顺序执行的[文件变换](TRANSFORMS.md)，可将 [TOML 转为 JSON](TRANSFORMS.md#toml_to_json)，再对输出文件[签名](TRANSFORMS.md#sign) |
 
 产品名和包名支持 Unicode，保留原文和大小写。名称不能为空或只包含空白字符。
 

@@ -37,7 +37,12 @@
     },
     "transforms": {
       "type": "array",
-      "items": { "$ref": "#/$defs/sign" },
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/sign" },
+          { "$ref": "#/$defs/toml_to_json" }
+        ]
+      },
       "default": []
     }
   },
@@ -67,6 +72,24 @@
               "type": "string",
               "pattern": "^\\.[^/\\\\*?\\[\\]\\x00-\\x1f]+$"
             }
+          }
+        }
+      }
+    },
+    "toml_to_json": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "params"],
+      "properties": {
+        "name": { "const": "toml_to_json" },
+        "params": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "pattern": "^[^\\\\]+$" }
           }
         }
       }

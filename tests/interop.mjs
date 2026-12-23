@@ -167,6 +167,43 @@ test('automatic initialization commits a buildable template without configuring 
   assert.equal(readFileSync(join(content, 'README.md'), 'utf8'), 'keep');
 });
 
+test('toml_to_json and sign operate on the files present at each step', t => {
+  const { root, code, env } = templateWorkspace(t);
+  const content = join(root, 'content');
+  execFileSync('git', ['init', '-q', '-b', 'main', content], { env });
+  const product = 'game';
+  const { publicKey } = createKeys(join(root, 'keys', product));
+  const unit = join(content, 'locals', product, 'menu');
+  const dir = join(unit, 'persistent', 'config', '界面');
+  mkdirSync(dir, { recursive: true });
+  const source = '[menu]\nstart = "开始"\nenabled = true\n';
+  writeFileSync(join(dir, 'menu.toml'), source);
+  const convert = '[[transforms]]\nname="toml_to_json"\nparams=[["**/*.toml", "config/**/*.toml"]]';
+  const signFiles = '[[transforms]]\nname="sign"\nparams=[[".json", ".toml"]]';
+  const dist = join(code, '.workspace/locals/dist');
+  const json = '{"menu":{"enabled":true,"start":"开始"}}';
+  for (const [steps, ext, signed] of [
+    [[convert, signFiles], 'json', json],
+    [[signFiles, convert], 'toml', source]
+  ]) {
+    writeFileSync(join(unit, 'package.toml'),
+      'schema_version=1\npackage="menu"\ncurrent="persistent"\n' + steps.join('\n'));
+    execFileSync(binary, ['locals'], { cwd: code, env });
+    const { payload } = JSON.parse(readFileSync(join(dist, 'products', product, 'index.json')));
+    const { packages } = JSON.parse(Buffer.from(payload, 'base64url'));
+    const sha = packages[0].versions.stable[0].manifest_sha512;
+    const { files } = JSON.parse(readFileSync(join(dist, 'manifests', sha + '.json')));
+    assert.deepEqual(files.map(f => f.path), ['config/界面/menu.json', `config/界面/menu.${ext}.sig`]);
+    const [output, signature] = files.map(file => Buffer.concat(
+      file.chunks.map(c => readFileSync(join(dist, 'objects', c.sha512 + '.bin')))
+    ));
+    assert.equal(output.toString(), json);
+    assert.ok(verify('sha512', Buffer.from(signed), { key: publicKey, dsaEncoding: 'der' }, signature));
+    assert.equal(readFileSync(join(dir, 'menu.toml'), 'utf8'), source);
+    assert.deepEqual(readdirSync(dir), ['menu.toml']);
+  }
+});
+
 test('automatic initialization skips existing directories, including empty ones', t => {
   const { root, init } = templateWorkspace(t);
   const content = join(root, 'content');

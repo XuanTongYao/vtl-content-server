@@ -1,5 +1,6 @@
 mod buffer;
 mod sign;
+mod toml_to_json;
 
 use crate::{
     chunk::Cache,
@@ -17,15 +18,17 @@ const MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
 
 // Tuple fields are positional arguments. Each variant declares its own types.
 #[derive(Deserialize)]
-#[serde(tag = "name", content = "params", rename_all = "lowercase")]
+#[serde(tag = "name", content = "params", rename_all = "snake_case")]
 pub enum Transform {
     Sign((Vec<String>,)),
+    TomlToJson((Vec<toml_to_json::Glob>,)),
 }
 
 impl Transform {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Sign(_) => "sign",
+            Self::TomlToJson(_) => "toml_to_json",
         }
     }
 }
@@ -162,6 +165,9 @@ impl<'a> Session<'a> {
             .collect();
         for transform in transforms {
             let changes = match transform {
+                Transform::TomlToJson((patterns,)) => {
+                    toml_to_json::convert(&files, cache, &self.available, patterns)?
+                }
                 Transform::Sign((suffixes,)) => sign::sign(
                     &files,
                     cache,
