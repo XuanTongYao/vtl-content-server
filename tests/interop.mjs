@@ -179,7 +179,7 @@ test('toml_to_json and sign operate on the files present at each step', t => {
   const source = '[menu]\nstart = "开始"\nenabled = true\n';
   writeFileSync(join(dir, 'menu.toml'), source);
   const convert = '[[transforms]]\nname="toml_to_json"\nparams=[["**/*.toml", "config/**/*.toml"]]';
-  const signFiles = '[[transforms]]\nname="sign"\nparams=[[".json", ".toml"]]';
+  const signFiles = '[[transforms]]\nname="sign"\nparams=[["config/**/*.json", "config/**/*.toml"]]';
   const dist = join(code, '.workspace/locals/dist');
   const json = '{"menu":{"enabled":true,"start":"开始"}}';
   for (const [steps, ext, signed] of [

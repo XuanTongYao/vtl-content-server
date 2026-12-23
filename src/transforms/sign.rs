@@ -1,4 +1,6 @@
-use super::{Buffer, Cache, Cell, Change, Entry, FileSigner, Files, Path, Paths};
+use super::{
+    Buffer, Cache, Cell, Change, Entry, FileSigner, Files, Glob, Path, Paths, matches_any,
+};
 use anyhow::{Context, Result};
 
 pub(super) fn sign<'a>(
@@ -7,11 +9,11 @@ pub(super) fn sign<'a>(
     available: &'a Cell<usize>,
     signer: &mut Option<FileSigner>,
     keys: &Path,
-    suffixes: &[String],
+    patterns: &[Glob],
 ) -> Result<Vec<Change<'a>>> {
     let targets: Vec<_> = files
         .iter()
-        .filter(|(path, _)| suffixes.iter().any(|suffix| path.ends_with(suffix)))
+        .filter(|(path, _)| matches_any(path, patterns))
         .map(|(path, file)| (path, file, format!("{path}.sig")))
         .collect();
     if targets.is_empty() {

@@ -157,10 +157,10 @@ exclude_versions = []
 
 [[transforms]]
 name = "sign"
-params = [[".txt"]]
+params = [["**/*.txt"]]
 ```
 
-`persistent/` 至少要有一个普通文件。`exclude_versions` 可以省略。上例的清单包含 `文本/问候.txt` 和 `文本/问候.txt.sig`，原始内容目录只保留前者。
+`persistent/` 至少要有一个普通文件。`exclude_versions` 可以省略。`sign` 使用[相对版本根目录的 glob 模式](TRANSFORMS.md#glob-匹配规则)。`**/*.txt` 匹配所有层级的 `.txt` 文件，`*.txt` 只匹配根目录。上例的清单包含 `文本/问候.txt` 和 `文本/问候.txt.sig`，原始内容目录只保留前者。
 
 正式构建读取 Git 中的原始字节。请确保内容仓库的 `.gitattributes` 包含[模板](content_template/.gitattributes)中的 `**/versions/**` 和 `**/persistent/**` 规则，避免提交时转换换行或应用文件过滤器。
 

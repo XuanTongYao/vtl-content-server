@@ -10,18 +10,42 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use buffer::Buffer;
+use glob::{MatchOptions, Pattern};
 use serde::Deserialize;
 use sha2::{Digest, Sha512};
 use std::{cell::Cell, collections::BTreeMap, path::Path};
 
 const MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
 
+// Compile once per package, before reading any of its versions.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+pub struct Glob(Pattern);
+
+impl TryFrom<String> for Glob {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        Pattern::new(&s)
+            .map(Self)
+            .map_err(|e| format!("invalid glob {s:?}: {e}"))
+    }
+}
+
+fn matches_any(path: &str, patterns: &[Glob]) -> bool {
+    let options = MatchOptions {
+        require_literal_separator: true,
+        ..MatchOptions::new()
+    };
+    patterns.iter().any(|p| p.0.matches_with(path, options))
+}
+
 // Tuple fields are positional arguments. Each variant declares its own types.
 #[derive(Deserialize)]
 #[serde(tag = "name", content = "params", rename_all = "snake_case")]
 pub enum Transform {
-    Sign((Vec<String>,)),
-    TomlToJson((Vec<toml_to_json::Glob>,)),
+    Sign((Vec<Glob>,)),
+    TomlToJson((Vec<Glob>,)),
 }
 
 impl Transform {
@@ -168,13 +192,13 @@ impl<'a> Session<'a> {
                 Transform::TomlToJson((patterns,)) => {
                     toml_to_json::convert(&files, cache, &self.available, patterns)?
                 }
-                Transform::Sign((suffixes,)) => sign::sign(
+                Transform::Sign((patterns,)) => sign::sign(
                     &files,
                     cache,
                     &self.available,
                     self.signers.entry(product.to_owned()).or_default(),
                     &self.keys.join(product),
-                    suffixes,
+                    patterns,
                 )?,
             };
             if !changes.is_empty() {
@@ -236,7 +260,7 @@ mod tests {
         let dir = tempfile::tempdir_in("target")?;
         let mut cache = Cache::new(dir.path());
         let mut session = Session::new(dir.path());
-        let transforms = [Transform::Sign((vec![".exe".into()],))];
+        let transforms = [Transform::Sign((vec![Glob(Pattern::new("**/*.exe")?)],))];
         let file = |path: &str| File {
             path: path.into(),
             data: Content {

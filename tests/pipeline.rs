@@ -489,11 +489,24 @@ fn persistent_updates_do_not_erase_semver_history() {
 }
 
 #[test]
-fn sign_obeys_suffixes_snapshots_and_immutable_releases() {
+fn sign_matches_version_relative_globs_once_and_preserves_release_history() {
     let repo = Repo::new();
-    let sign = "[[transforms]]\nname='sign'\nparams=[['.pck', '.tar.gz', '.gz', '.sig']]";
+    let sign = "[[transforms]]\nname='sign'\nparams=[['**/*.pck', 'a/*', '*.tar.gz', '*.gz', '**/*.sig', '.dll', 'LICENSE', '插件/?.dll']]";
     repo.config("game/pkg", "1.0.0", sign);
-    for path in ["a/data.pck", "b.PCK", "c.tar.gz", "manual.sig", "skip"] {
+    for path in [
+        ".dll",
+        "LICENSE",
+        "a/data.pck",
+        "a/nested/inner.pck",
+        "a/nested/skip",
+        "b.PCK",
+        "c.tar.gz",
+        "dir/extra.tar.gz",
+        "helper.dll",
+        "manual.sig",
+        "插件/中文.dll",
+        "插件/音.dll",
+    ] {
         repo.put(&format!("game/pkg/versions/1.0.0/{path}"), path);
     }
     repo.put("game/pkg/versions/1.1.0-beta.1/empty.pck", []);
@@ -516,14 +529,25 @@ fn sign_obeys_suffixes_snapshots_and_immutable_releases() {
     assert_eq!(
         files("stable"),
         [
+            ".dll",
+            ".dll.sig",
+            "LICENSE",
+            "LICENSE.sig",
             "a/data.pck",
             "a/data.pck.sig",
+            "a/nested/inner.pck",
+            "a/nested/inner.pck.sig",
+            "a/nested/skip",
             "b.PCK",
             "c.tar.gz",
             "c.tar.gz.sig",
+            "dir/extra.tar.gz",
+            "helper.dll",
             "manual.sig",
             "manual.sig.sig",
-            "skip"
+            "插件/中文.dll",
+            "插件/音.dll",
+            "插件/音.dll.sig",
         ]
     );
     assert_eq!(files("unstable"), ["empty.pck", "empty.pck.sig"]);
@@ -668,7 +692,7 @@ fn enabling_sign_requires_excluding_already_published_versions() {
     repo.commit();
     repo.publish();
     let original = repo.index();
-    let sign = "[[transforms]]\nname='sign'\nparams=[['.pck']]";
+    let sign = "[[transforms]]\nname='sign'\nparams=[['**/*.pck']]";
     repo.config(unit, "2.0.0", sign);
     repo.put("game/base/versions/2.0.0/game.pck", "updated");
     repo.commit();
@@ -713,13 +737,11 @@ fn transform_errors_and_persistent_layout_are_checked_before_publication() {
     for params in [
         "[]",
         "[[]]",
-        "['.pck']",
-        "[['.pck', 1]]",
-        "[['.pck'], ['.txt']]",
-        "[['.']]",
-        "[['pck']]",
-        "[['.*']]",
-        "[['.dir/file']]",
+        "['*.pck']",
+        "[['*.pck', 1]]",
+        "[['*.pck'], ['*.txt']]",
+        "[['']]",
+        r"[['dir\*.pck']]",
     ] {
         config(
             "persistent",
@@ -727,7 +749,12 @@ fn transform_errors_and_persistent_layout_are_checked_before_publication() {
         );
         repo.fails("locals", "schema /transforms");
     }
-    let sign = "[[transforms]]\nname='sign'\nparams=[['.pck']]";
+    config(
+        "persistent",
+        "[[transforms]]\nname='sign'\nparams=[['*.pck', 'dir/**.dll']]",
+    );
+    repo.fails("locals", "invalid glob \"dir/**.dll\"");
+    let sign = "[[transforms]]\nname='sign'\nparams=[['**/*.pck']]";
     config("persistent", &sign.replace("sign", "unknown"));
     repo.fails("locals", "schema /transforms");
     config(

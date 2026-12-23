@@ -37,12 +37,7 @@
     },
     "transforms": {
       "type": "array",
-      "items": {
-        "oneOf": [
-          { "$ref": "#/$defs/sign" },
-          { "$ref": "#/$defs/toml_to_json" }
-        ]
-      },
+      "items": { "$ref": "#/$defs/glob_transform" },
       "default": []
     }
   },
@@ -55,33 +50,12 @@
     }
   },
   "$defs": {
-    "sign": {
+    "glob_transform": {
       "type": "object",
       "additionalProperties": false,
       "required": ["name", "params"],
       "properties": {
-        "name": { "const": "sign" },
-        "params": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 1,
-          "items": {
-            "type": "array",
-            "minItems": 1,
-            "items": {
-              "type": "string",
-              "pattern": "^\\.[^/\\\\*?\\[\\]\\x00-\\x1f]+$"
-            }
-          }
-        }
-      }
-    },
-    "toml_to_json": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["name", "params"],
-      "properties": {
-        "name": { "const": "toml_to_json" },
+        "name": { "enum": ["sign", "toml_to_json"] },
         "params": {
           "type": "array",
           "minItems": 1,

@@ -1,24 +1,7 @@
-use super::{Buffer, Cache, Cell, Change, Entry, Files};
+use super::{Buffer, Cache, Cell, Change, Entry, Files, Glob, matches_any};
 use anyhow::{Context, Result, ensure};
-use glob::{MatchOptions, Pattern};
-use serde::Deserialize;
 use std::io::{BufWriter, IntoInnerError};
 use toml::Value;
-
-// Compile once per package, before reading any of its versions.
-#[derive(Deserialize)]
-#[serde(try_from = "String")]
-pub struct Glob(Pattern);
-
-impl TryFrom<String> for Glob {
-    type Error = String;
-
-    fn try_from(s: String) -> Result<Self, Self::Error> {
-        Pattern::new(&s)
-            .map(Self)
-            .map_err(|e| format!("invalid glob {s:?}: {e}"))
-    }
-}
 
 fn parse(file: &Entry, cache: &Cache) -> Result<Value> {
     let size = match file {
@@ -66,16 +49,12 @@ pub(super) fn convert<'a>(
     available: &'a Cell<usize>,
     patterns: &[Glob],
 ) -> Result<Vec<Change<'a>>> {
-    let options = MatchOptions {
-        require_literal_separator: true,
-        ..MatchOptions::new()
-    };
     let mut changes = Vec::new();
     for (path, file) in files {
         let Some(stem) = path.strip_suffix(".toml") else {
             continue;
         };
-        if !patterns.iter().any(|p| p.0.matches_with(path, options)) {
+        if !matches_any(path, patterns) {
             continue;
         }
         let data = json(file, cache, available).with_context(|| format!("toml_to_json {path}"))?;

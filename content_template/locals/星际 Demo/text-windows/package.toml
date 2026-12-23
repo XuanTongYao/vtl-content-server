@@ -6,4 +6,4 @@ exclude_versions = []
 
 [[transforms]]
 name = "sign"
-params = [[".txt"]]
+params = [["**/*.txt"]]
