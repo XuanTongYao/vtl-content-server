@@ -5,6 +5,7 @@ use crate::{
     source::{Paths, check_package, check_path, check_platform, check_product},
 };
 use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha512};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -47,6 +48,13 @@ fn check_limits(count: usize, size: u64) -> Result<()> {
     ensure!(count <= COUNT_LIMIT, "more than 20000 assets");
     ensure!(size <= FILE_LIMIT, "asset exceeds 25 MiB");
     Ok(())
+}
+
+fn hash_hex(encoded: &str) -> Result<String> {
+    let mut digest = [0; 64];
+    let len = STANDARD.decode_slice(encoded, &mut digest)?;
+    ensure!(len == 64, "invalid SHA-512 length");
+    Ok(base16ct::lower::encode_string(&digest))
 }
 
 pub fn site(root: &Path, keys: &Path) -> Result<()> {
@@ -95,11 +103,10 @@ pub fn site(root: &Path, keys: &Path) -> Result<()> {
             );
             pkg.versions.validate(&pkg.current)?;
             for release in pkg.versions.iter() {
-                let sha = &release.manifest_sha512;
-                ensure!(valid_hash(sha), "invalid manifest SHA-512");
-                let name = manifest_path(sha);
+                let sha = hash_hex(&release.manifest_sha512)?;
+                let name = manifest_path(&sha);
                 let raw = fs::read(root.join(&name)).with_context(|| name.clone())?;
-                ensure!(hash(&raw) == *sha, "manifest digest mismatch: {name}");
+                ensure!(hash(&raw) == sha, "manifest digest mismatch: {name}");
                 referenced.insert(name);
                 let manifest: Manifest = serde_json::from_slice(&raw)?;
                 ensure!(
@@ -117,21 +124,19 @@ pub fn site(root: &Path, keys: &Path) -> Result<()> {
                     let mut size = 0u64;
                     for c in &file.data.chunks {
                         ensure!(
-                            valid_hash(&c.sha512) && c.size > 0 && c.size <= MAX as u64,
+                            c.size > 0 && c.size <= MAX as u64,
                             "invalid chunk in {}",
                             file.path
                         );
-                        let name = object_path(&c.sha512);
+                        let sha = hash_hex(&c.sha512)?;
+                        let name = object_path(&sha);
                         let data = fs::read(root.join(&name)).with_context(|| name.clone())?;
                         ensure!(
                             data.len() as u64 == c.size,
                             "chunk digest/length mismatch: {name}"
                         );
                         if !referenced.contains(&name) {
-                            ensure!(
-                                hash(&data) == c.sha512,
-                                "chunk digest/length mismatch: {name}"
-                            );
+                            ensure!(hash(&data) == sha, "chunk digest/length mismatch: {name}");
                             objects += 1;
                             referenced.insert(name);
                         }
@@ -140,8 +145,7 @@ pub fn site(root: &Path, keys: &Path) -> Result<()> {
                     }
                     ensure!(
                         size == file.data.size
-                            && base16ct::lower::encode_string(&whole.finalize())
-                                == file.data.sha512,
+                            && STANDARD.encode(whole.finalize()) == file.data.sha512,
                         "file digest/length mismatch: {}",
                         file.path
                     );

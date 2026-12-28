@@ -1,4 +1,7 @@
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as B64},
+};
 use p521::SecretKey;
 use p521::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
 use serde_json::Value;
@@ -10,6 +13,10 @@ use std::{
 use tempfile::TempDir;
 
 struct Repo(TempDir);
+
+fn hash_hex(encoded: &str) -> String {
+    base16ct::lower::encode_string(&STANDARD.decode(encoded).unwrap())
+}
 
 fn write(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) {
     fs::create_dir_all(path.as_ref().parent().unwrap()).unwrap();
@@ -221,14 +228,14 @@ fn locals_read_the_worktree_without_changing_git() {
         (&releases[1], "data", &b"edited"[..]),
     ] {
         let sha = release["manifest_sha512"].as_str().unwrap();
-        let raw = fs::read(dist.join(format!("manifests/{sha}.json"))).unwrap();
+        let raw = fs::read(dist.join(format!("manifests/{}.json", hash_hex(sha)))).unwrap();
         let manifest: Value = serde_json::from_slice(&raw).unwrap();
         let files = manifest["files"].as_array().unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0]["path"], name);
         let hash = files[0]["chunks"][0]["sha512"].as_str().unwrap();
         assert_eq!(
-            fs::read(dist.join(format!("objects/{hash}.bin"))).unwrap(),
+            fs::read(dist.join(format!("objects/{}.bin", hash_hex(hash)))).unwrap(),
             bytes
         );
     }
@@ -332,7 +339,7 @@ fn large_committed_file() {
     let sha = index["packages"][0]["versions"]["stable"][0]["manifest_sha512"]
         .as_str()
         .unwrap();
-    let raw = repo.raw(&format!("manifests/{sha}.json"));
+    let raw = repo.raw(&format!("manifests/{}.json", hash_hex(sha)));
     let file = &serde_json::from_slice::<Value>(&raw).unwrap()["files"][0];
     assert_eq!(file["size"], size);
     assert!(file["chunks"].as_array().unwrap().len() > 256);
@@ -518,7 +525,8 @@ fn sign_matches_version_relative_globs_once_and_preserves_release_history() {
             .as_str()
             .unwrap();
         let manifest: Value =
-            serde_json::from_slice(&repo.raw(&format!("manifests/{sha}.json"))).unwrap();
+            serde_json::from_slice(&repo.raw(&format!("manifests/{}.json", hash_hex(sha))))
+                .unwrap();
         manifest["files"]
             .as_array()
             .unwrap()
@@ -746,7 +754,8 @@ fn toml_to_json_matches_version_relative_paths_and_preserves_release_history() {
             .as_str()
             .unwrap();
         let manifest: Value =
-            serde_json::from_slice(&repo.raw(&format!("manifests/{sha}.json"))).unwrap();
+            serde_json::from_slice(&repo.raw(&format!("manifests/{}.json", hash_hex(sha))))
+                .unwrap();
         manifest["files"]
             .as_array()
             .unwrap()
@@ -755,7 +764,7 @@ fn toml_to_json_matches_version_relative_paths_and_preserves_release_history() {
                 let sha = f["chunks"][0]["sha512"].as_str().unwrap();
                 (
                     f["path"].as_str().unwrap().to_owned(),
-                    String::from_utf8(repo.raw(&format!("objects/{sha}.bin"))).unwrap(),
+                    String::from_utf8(repo.raw(&format!("objects/{}.bin", hash_hex(sha)))).unwrap(),
                 )
             })
             .collect::<std::collections::BTreeMap<_, _>>()
@@ -951,7 +960,7 @@ fn package_names_preserve_unicode_and_release_identity() {
     let hash = pkg["versions"]["stable"][0]["manifest_sha512"]
         .as_str()
         .unwrap();
-    let raw = repo.raw(&format!("manifests/{hash}.json"));
+    let raw = repo.raw(&format!("manifests/{}.json", hash_hex(hash)));
     assert_eq!(
         serde_json::from_slice::<Value>(&raw).unwrap()["package"],
         package
@@ -1042,10 +1051,10 @@ fn signature_manifest_and_chunk_tampering() {
     let h = index["packages"][0]["versions"]["stable"][0]["manifest_sha512"]
         .as_str()
         .unwrap();
-    let manifest = format!("manifests/{h}.json");
+    let manifest = format!("manifests/{}.json", hash_hex(h));
     let doc: Value = serde_json::from_slice(&repo.raw(&manifest)).unwrap();
     let c = doc["files"][0]["chunks"][0]["sha512"].as_str().unwrap();
-    let object = format!("objects/{c}.bin");
+    let object = format!("objects/{}.bin", hash_hex(c));
     for (path, msg) in [(&manifest, "manifest digest"), (&object, "chunk digest")] {
         let saved = repo.raw(path);
         let location = repo.0.path().join("code/dist").join(path);

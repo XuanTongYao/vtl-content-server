@@ -10,6 +10,7 @@ import { checkSite } from '../scripts/check.mjs';
 const target = resolve(process.env.CARGO_TARGET_DIR || 'target');
 const binary = join(target, 'debug', 'vtl-content' + (process.platform === 'win32' ? '.exe' : ''));
 const initScript = resolve('scripts/init-content.mjs');
+const hashHex = encoded => Buffer.from(encoded, 'base64').toString('hex');
 
 function workspace(t) {
   const root = mkdtempSync(join(target, 'tmp', 'interop-'));
@@ -146,11 +147,11 @@ test('automatic initialization commits a buildable template without configuring 
   assert.equal(windows.current, 'persistent');
   assert.deepEqual(windows.versions.unstable, []);
   assert.deepEqual(windows.versions.stable.map(r => r.version), ['persistent']);
-  const sha = windows.versions.stable[0].manifest_sha512;
+  const sha = hashHex(windows.versions.stable[0].manifest_sha512);
   const manifest = JSON.parse(readFileSync(join(dist, 'manifests', sha + '.json')));
   assert.equal(manifest.version, 'persistent');
   assert.deepEqual(manifest.files.map(f => f.path), ['文本/问候.txt', '文本/问候.txt.sig']);
-  const signature = readFileSync(join(dist, 'objects', manifest.files[1].chunks[0].sha512 + '.bin'));
+  const signature = readFileSync(join(dist, 'objects', hashHex(manifest.files[1].chunks[0].sha512) + '.bin'));
   const input = join(content, 'locals', product, 'text-windows', 'persistent', '文本/问候.txt');
   const verifier = createVerify('sha512');
   for await (const chunk of createReadStream(input)) verifier.update(chunk);
@@ -192,11 +193,11 @@ test('validate_toml, toml_to_json and sign operate on the files present at each 
     execFileSync(binary, ['locals'], { cwd: code, env });
     const { payload } = JSON.parse(readFileSync(join(dist, 'products', product, 'index.json')));
     const { packages } = JSON.parse(Buffer.from(payload, 'base64url'));
-    const sha = packages[0].versions.stable[0].manifest_sha512;
+    const sha = hashHex(packages[0].versions.stable[0].manifest_sha512);
     const { files } = JSON.parse(readFileSync(join(dist, 'manifests', sha + '.json')));
     assert.deepEqual(files.map(f => f.path), ['config/界面/menu.json', `config/界面/menu.${ext}.sig`]);
     const [output, signature] = files.map(file => Buffer.concat(
-      file.chunks.map(c => readFileSync(join(dist, 'objects', c.sha512 + '.bin')))
+      file.chunks.map(c => readFileSync(join(dist, 'objects', hashHex(c.sha512) + '.bin')))
     ));
     assert.equal(output.toString(), json);
     assert.ok(verify('sha512', Buffer.from(signed), { key: publicKey, dsaEncoding: 'der' }, signature));
@@ -224,7 +225,7 @@ test('Node PEM, ES512 signatures in both directions, live checks against a local
   mkdirSync(join(unit, 'versions', '1.0.0'), { recursive: true });
   const { publicKey, privateKey } = createKeys(join(root, 'custom-keys', product));
   writeFileSync(join(unit, 'package.toml'), 'schema_version=1\npackage="base"\ncurrent="1.0.0"\n');
-  const data = Buffer.from([0, 13, 10, 255]);
+  const data = Buffer.from([0, 13, 10, 255, 2]); // Digest contains both '+' and '/'.
   writeFileSync(join(unit, 'versions', '1.0.0', 'data.bin'), data);
   const git = (...args) => execFileSync('git', args, { cwd: content });
   git('init', '-b', 'main');
@@ -260,9 +261,17 @@ test('Node PEM, ES512 signatures in both directions, live checks against a local
     await checkSite('http://127.0.0.1:' + server.address().port, { indexes: { [product]: jws } }, {});
     const index = JSON.parse(Buffer.from(jws.payload, 'base64url'));
     assert.equal(index.product, product);
+    const sha = index.packages[0].versions.stable[0].manifest_sha512;
+    const manifest = readFileSync(join('dist', 'manifests', hashHex(sha) + '.json'));
+    assert.equal(sha, createHash('sha512').update(manifest).digest('base64'));
+    const expected = createHash('sha512').update(data).digest('base64');
+    const file = JSON.parse(manifest).files[0];
+    assert.equal(file.sha512, expected);
+    assert.equal(file.chunks[0].sha512, expected);
+    assert.ok(manifest.includes(expected));
     assert.deepEqual(requests, [
       '/products/RokuRoku%20%E6%B5%8B%E8%AF%95%20%231%2B%252F%20%F0%9F%8E%AE/index.json',
-      '/manifests/' + index.packages[0].versions.stable[0].manifest_sha512 + '.json',
+      '/manifests/' + hashHex(sha) + '.json',
       '/objects/' + createHash('sha512').update(data).digest('hex') + '.bin'
     ]);
   } finally {

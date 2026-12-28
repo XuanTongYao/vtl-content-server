@@ -202,13 +202,17 @@ npm run deploy
 
 ## 公开格式
 
-从产品 ID 开始，按**产品索引 → 版本清单 → 文件分块**的顺序读取。所有 SHA-512 值都用 128 个小写十六进制字符表示。
+从产品 ID 开始，按**产品索引 → 版本清单 → 文件分块**的顺序读取。
+
+索引里的 `manifest_sha512`、清单里的文件和分块 `sha512` 均使用标准 Base64 编码 SHA-512 的 64 个原始字节。每个值长 88 个字符，保留 `+`、`/` 和末尾的 `==`，不做额外转义。
+
+构造资源路径时，将字段值从 Base64 解码为 64 字节，再将这些字节写成 128 个小写十六进制字符，作为下表中的 `{hex}`。公钥标识 `kid` 也使用小写十六进制。
 
 | 请求路径 | 路径参数来源 | 缓存策略 |
 | --- | --- | --- |
 | `/products/{product}/index.json` | 产品 ID，例如 `星际 Demo` | `public, max-age=0, must-revalidate` |
-| `/manifests/{manifest_sha512}.json` | 索引中所选版本的 `manifest_sha512` | `public, max-age=31536000, immutable` |
-| `/objects/{sha512}.bin` | 清单中每个 `chunks[]` 元素的 `sha512` | `public, max-age=31536000, immutable` |
+| `/manifests/{hex}.json` | 索引中所选版本的 `manifest_sha512` | `public, max-age=31536000, immutable` |
+| `/objects/{hex}.bin` | 清单中每个 `chunks[]` 元素的 `sha512` | `public, max-age=31536000, immutable` |
 
 ### 1. 获取并验证产品索引
 
@@ -260,21 +264,21 @@ npm run deploy
         "stable": [
           {
             "version": "1.1.0",
-            "manifest_sha512": "2f8549588df5c33259180c55e43a2d23fa4640e2621a257c9eea854e518a88a3d5767d03b532bb91cffda269debf2ddb2bb2e14d53794b6370352d58fd879151"
+            "manifest_sha512": "W+XmaZBD06m7ZMcpnVCe+E8vz6rhF6ZVIReIkrC3zxDd1LP9kCscvoV8FDJFi7ZuOjS4pm5qE87F2+bfoCN9Ig=="
           },
           {
             "version": "1.0.0",
-            "manifest_sha512": "879bd9269b88dcf0faa6df5405f67b6cc7f21a9b16dade59d81daa521b1b4d21dab312ab7fc183e4a13428a972745b7f828fdf7ced0f5bf1c485612dfd965652"
+            "manifest_sha512": "I6Yf2nuc77JpdbFLroQ6NSSHg4IELTe7/oCTmCx+4FYBpt6X1ilblNzhDptOVx8GieiZIXM7Ti5BjO1eDxyEkg=="
           }
         ],
         "unstable": [
           {
             "version": "1.2.0+build.7",
-            "manifest_sha512": "a58d143e574ac4638701b540ca0a3a46ed9ec0c2530e038896e98a45a4edaa195fee14423a03818be557c0da75ac38f512d323efa30320adb425ffd85a7d1ab5"
+            "manifest_sha512": "yOc9saBxc+Nj+iqdJyrOz5GgA8OTJRQROs0lSrCksXk5Xlk5WqnmD58Cte7cueCJvuVuhBPKVB8v/0AVB6XIIw=="
           },
           {
             "version": "1.2.0-beta.1",
-            "manifest_sha512": "68139f3c9ab82c022997628c996a47f7ecdf17d35693a9a3657258ecfbf1e3a293d3e8734e14eeb0ac60c4918f54c6112b02dfc18815277bc3aa26828f107c73"
+            "manifest_sha512": "VajbxV67Rfg1gUBHWX22MiIjmTAaTP7jHhWSKXomiaK8ZQneRkUh4Tmj/Y/VWu6ZXl+dNLIW4v3uuoFrg6BNuQ=="
           }
         ]
       }
@@ -298,7 +302,7 @@ npm run deploy
   "current": "persistent",
   "versions": {
     "stable": [
-      { "version": "persistent", "manifest_sha512": "<清单的 SHA-512>" }
+      { "version": "persistent", "manifest_sha512": "<清单的 SHA-512，标准 Base64>" }
     ],
     "unstable": []
   }
@@ -307,7 +311,7 @@ npm run deploy
 
 ### 3. 下载并校验版本清单
 
-用所选条目的 `manifest_sha512` 请求 `/manifests/{manifest_sha512}.json`。**先对响应正文的原始字节计算 SHA-512，与索引中的值比对，再解析 JSON。** 清单是普通 JSON，以下缩进仅用于展示。
+将所选条目的 `manifest_sha512` 转为小写十六进制后，请求 `/manifests/{hex}.json`。**先对响应正文的原始字节计算 SHA-512，与索引字段解码后的字节比对，再解析 JSON。** 清单是普通 JSON，以下缩进仅用于展示。
 
 ```json
 {
@@ -320,10 +324,10 @@ npm run deploy
     {
       "path": "hello.txt",
       "size": 30,
-      "sha512": "9b6fb4d40d1a3ce4bd0a09d1b2b009b3af394b6dbca900b193d660fe69d89a862ff5dbf0c120fe8a6e4aedd328edbab03fd1612e1590ead749ec95e231ed3860",
+      "sha512": "m2+01A0aPOS9CgnRsrAJs685S228qQCxk9Zg/mnYmoYv9dvwwSD+im5K7dMo7bqwP9FhLhWQ6tdJ7JXiMe04YA==",
       "chunks": [
         {
-          "sha512": "9b6fb4d40d1a3ce4bd0a09d1b2b009b3af394b6dbca900b193d660fe69d89a862ff5dbf0c120fe8a6e4aedd328edbab03fd1612e1590ead749ec95e231ed3860",
+          "sha512": "m2+01A0aPOS9CgnRsrAJs685S228qQCxk9Zg/mnYmoYv9dvwwSD+im5K7dMo7bqwP9FhLhWQ6tdJ7JXiMe04YA==",
           "size": 30
         }
       ]
@@ -336,7 +340,7 @@ npm run deploy
 
 ### 4. 按顺序还原文件
 
-1. 对每个 `chunks[]` 元素，请求 `/objects/{sha512}.bin`，校验返回的原始分块与该项的 `size` 和 `sha512` 是否相符。
+1. 将每个 `chunks[]` 元素的 `sha512` 转为小写十六进制后，请求 `/objects/{hex}.bin`，校验返回的原始分块与该项的 `size` 和 `sha512` 是否相符。
 2. 按 `chunks` 的数组顺序拼接字节，再用文件级的 `size` 和 `sha512` 校验完整文件。空文件的 `size` 为 `0`，`chunks` 为 `[]`，无需下载分块。
 
 上例的 `hello.txt` 只有一个分块，因此文件和分块的哈希相同。构建器对每个文件独立使用 FastCDC v2020，最小、目标平均和最大块长分别为 1、4、16 MiB（Level 1，seed 0），末块可以小于 1 MiB。

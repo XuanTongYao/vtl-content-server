@@ -8,6 +8,7 @@ use crate::{
     verify,
 };
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -48,6 +49,10 @@ fn write_asset(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
     fs::write(path, bytes)?;
     Ok(())
+}
+
+fn hash_base64(hex: &str) -> Result<String> {
+    Ok(STANDARD.encode(base16ct::lower::decode(hex, &mut [0; 64])?))
 }
 
 fn build(op: &str, keys: &Path) -> Result<()> {
@@ -118,10 +123,14 @@ fn build(op: &str, keys: &Path) -> Result<()> {
                     .run(files, &input.processors, &mut cache, &variant.product)
                     .with_context(|| variant.key(&snapshot.version))?;
             }
-            for file in &files {
+            for file in &mut files {
                 cache.link_chunks(&file.data, &stage).with_context(|| {
                     format!("{}: {}", variant.key(&snapshot.version), file.path)
                 })?;
+                file.data.sha512 = hash_base64(&file.data.sha512)?;
+                for chunk in &mut file.data.chunks {
+                    chunk.sha512 = hash_base64(&chunk.sha512)?;
+                }
             }
             let value = Manifest {
                 schema_version: 1,
@@ -136,7 +145,7 @@ fn build(op: &str, keys: &Path) -> Result<()> {
             versions.push(
                 Release {
                     version: value.version,
-                    manifest_sha512: digest,
+                    manifest_sha512: hash_base64(&digest)?,
                 },
                 snapshot.stable,
             );

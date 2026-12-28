@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 
 const digest = data => createHash('sha512').update(data).digest('hex');
+const hashHex = value => Buffer.from(value, 'base64').toString('hex');
 
 async function fetchChecked(base, path, sha, immutable) {
   for (let attempt = 0; ; attempt++) {
@@ -47,12 +48,14 @@ export async function checkSite(url, record, previous) {
       const prefix = [product, pkg.package, pkg.platform, ''].join('/');
       const added = versions.filter(v => !previous.hashes?.[prefix + v.version]);
       const sample = added.length ? added : [versions.find(v => v.version === pkg.current)];
-      for (const { manifest_sha512: sha } of sample) {
+      for (const release of sample) {
+        const sha = hashHex(release.manifest_sha512);
         const manifest = JSON.parse(await fetchChecked(base, `manifests/${sha}.json`, sha, true));
         const chunks = manifest.files.flatMap(file => file.chunks);
-        const chunk = chunks.find(c => !known.has(c.sha512) && !sampled.has(c.sha512)) ?? chunks[0];
+        const chunk = chunks.find(c => !sampled.has(c.sha512) && !known.has(hashHex(c.sha512))) ?? chunks[0];
         if (chunk && !sampled.has(chunk.sha512)) {
-          await fetchChecked(base, `objects/${chunk.sha512}.bin`, chunk.sha512, true);
+          const hex = hashHex(chunk.sha512);
+          await fetchChecked(base, `objects/${hex}.bin`, hex, true);
           sampled.add(chunk.sha512);
         }
       }
