@@ -120,7 +120,7 @@ test('failed git init leaves both missing and empty destinations ready for retry
 
 test('initialization and builds keep content repositories out of replaceable directories', t => {
   const { code, env, init } = templateWorkspace(t);
-  for (const path of ['.workspace/locals/staging', 'dist/subdir']) {
+  for (const path of ['.workspace/locals/staging', '.workspace/objects', 'dist/subdir']) {
     env.VTL_CONTENT_DIR = path;
     assert.throws(() => init(), /outside build directories/);
     const dir = join(code, path);
@@ -129,6 +129,9 @@ test('initialization and builds keep content repositories out of replaceable dir
     execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir, env });
     const head = join(dir, '.git', 'HEAD');
     const saved = readFileSync(head);
+    if (path === '.workspace/objects') {
+      assert.throws(() => execFileSync(binary, ['gc'], { cwd: code, env, stdio: 'pipe' }), /outside build directories/);
+    }
     for (const op of ['locals', 'build', 'prepare']) {
       assert.throws(() => execFileSync(binary, [op], { cwd: code, env, stdio: 'pipe' }), /outside build directories/);
       assert.deepEqual(readFileSync(head), saved);
@@ -301,7 +304,7 @@ test('Node PEM, ES512 signatures in both directions, live checks against a local
   const cwd = process.cwd();
   try {
     process.chdir(code);
-    await checkSite('http://127.0.0.1:' + server.address().port, { indexes: { [product]: jws } }, {});
+    await checkSite('http://127.0.0.1:' + server.address().port, { indexes: { [product]: jws }, hashes: {}, added: [] });
     const index = JSON.parse(Buffer.from(jws.payload, 'base64url'));
     assert.equal(index.product, product);
     const sha = index.packages[0].versions.stable[0].manifest_sha512;

@@ -177,7 +177,22 @@ npx wrangler whoami
 npm run deploy
 ```
 
-发布命令会检查已发布版本是否被修改，记录待发布内容，再调用 Wrangler 上传。直接执行 `wrangler deploy` 会跳过这些保护。Wrangler 返回部署版本 ID 后，脚本先记录发布成功，再比对线上各产品索引的原始字节，抽查清单、分块和缓存头。部署传播期间检查会自动重试。
+### 发布记录
+
+每次确认发布后，构建器都会在内容仓库中新增一个 Git 附注标签，依次命名为 `vtl/releases/1`、`vtl/releases/2`、`vtl/releases/3`。标签直接指向构建使用的内容提交。发布不会创建额外提交或改动当前分支、暂存区和工作区文件。`npm run build` 和 `npm run locals` 不创建标签。
+
+构建器按编号依次读取标签消息中的 JSON，重建发布历史。第一条记录以空站点为起点，后续记录只保存相对于上一次确认发布的变化。
+
+| 字段 | 内容 |
+| --- | --- |
+| `previous` | 上一个正式标签的对象 ID，首次为 `null` |
+| `hashes` | 首次发布的 SemVer 版本及其清单哈希，已发布的版本即使下架也保留保护 |
+| `indexes` | 新增或变更的产品及其完整签名索引，移除的产品标为 `null` |
+| `added`、`removed` | 本次新增和不再引用的分块哈希 |
+
+上传前，构建器将候选标签对象保存在本地引用 `refs/vtl/pending` 中，并以 `vtl-<待确认标签对象 ID>` 作为部署消息。Wrangler 返回部署版本 ID 后，构建器在同一次 Git 引用事务中创建正式标签并删除待确认引用，随后抽查线上资源。撤销只删除待确认引用。直接执行 `wrangler deploy` 会跳过发布记录和版本不可变检查。
+
+正式标签不得删除、改名或覆盖。构建器发现编号断档或前后记录不匹配时会拒绝正式构建。若确认时编号已被占用，构建器拒绝覆盖并保留待确认记录。
 
 ## 公开格式
 
@@ -330,32 +345,45 @@ npm run deploy
 
 持久包可以直接修改 `persistent/` 下的文件，提交后重新发布。需要回退时，恢复相应文件并重新发布。允许在两种模式间切换，切换模式、删除目录或排除版本均不会解除已发布 SemVer 版本的内容保护。
 
-若上传中断或构建提示 `pending deployment`，执行 `npm run recover` 查看候选提交 ID 和远端部署历史。补记发布记录时必须保留对应的 `dist/`。待确认记录未处理前，正式构建和发布都会失败。
+如果 Cloudflare 已经上线新版本，但本机在收到响应前断网，待确认记录可用于核对本次上传并补记发布结果。待确认记录未处理前，正式构建和发布都会失败，防止覆盖可能已经上线的版本。
+
+遇到 `pending deployment` 时，执行 `npm run recover` 查看待确认标签对象 ID 和远端部署历史。补记发布记录时必须保留对应的 `dist/`。
 
 | 状态 | 操作 |
 | --- | --- |
-| 远端历史包含 `vtl-<候选提交 ID>`，且该版本在线 | 执行 `npm run recover -- https://<worker>.<account>.workers.dev`，本地验证和线上抽查通过后补记发布记录 |
-| 已确认该候选从未上线 | 执行 `npm run recover -- --discard <完整候选提交ID>` 清除待确认记录，再重新发布 |
+| 远端历史包含 `vtl-<待确认标签对象 ID>`，且该版本在线 | 执行 `npm run recover -- https://<worker>.<account>.workers.dev`，本地验证和线上抽查通过后补记发布记录 |
+| 已确认本次上传从未上线 | 执行 `npm run recover -- --discard <完整待确认标签对象ID>` 清除待确认记录，再重新发布 |
 | 尚不能确认是否上线 | 保留待确认记录，核对 Cloudflare 的部署历史和当前在线版本 |
 
 如果日志已显示 `Release recorded`，随后线上抽查失败，发布记录已经生效。已确认的版本仍受保护。此时应检查部署目标和传播状态。
 
 ## 备份与缓存
 
-仅备份内容仓库的工作分支会遗漏发布历史 `refs/vtl/releases` 和待确认记录 `refs/vtl/pending`。首次提交后，可在 `code/` 下备份所有 Git 引用。以下命令使用默认目录，密钥和未提交的文件需单独备份。若有待确认部署，还需保留对应的 `code/dist/`。
+备份必须包含全部 `vtl/releases/*` 标签。若遗漏最近的标签，构建器无法从本地判断历史是否完整，可能失去对应版本的保护。
+
+使用 Git 远端时，建议在发布前同步全部正式标签，发布确认后推送内容分支和标签。以下示例使用默认目录和 `main` 分支。`git push --tags` 会推送仓库的所有标签，不包含本地待确认引用。若只想推送发布标签，可以使用 `git -C ../content push origin "refs/tags/vtl/releases/*:refs/tags/vtl/releases/*"`。
+
+```sh
+git -C ../content push origin main
+git -C ../content push origin --tags
+```
+
+同一站点必须协调发布顺序。不同机器可能同时使用同一编号，推送冲突时不得强制覆盖，必须先核对远端标签和实际部署历史。
+
+离线备份可以使用 Git bundle。以下命令保留全部引用，包括可能存在的 `refs/vtl/pending`。密钥和未提交的文件需单独备份。若有待确认部署，还必须保留对应的 `code/dist/`。
 
 ```sh
 git -C ../content bundle create ../content.bundle --all
 git -C ../content bundle verify ../content.bundle
 ```
 
-恢复到新目录后，显式取回发布记录，核对引用与备份中的提交 ID。将 `VTL_CONTENT_DIR` 指向恢复后的仓库。
+恢复到新目录后，显式取回发布标签，核对标签对象 ID 与备份是否一致。将 `VTL_CONTENT_DIR` 指向恢复后的仓库。
 
 ```sh
 git clone ../content.bundle ../content-restored
-git -C ../content-restored fetch origin "refs/vtl/*:refs/vtl/*"
+git -C ../content-restored fetch origin "refs/tags/vtl/releases/*:refs/tags/vtl/releases/*" "refs/vtl/*:refs/vtl/*"
 git bundle list-heads ../content.bundle
-git -C ../content-restored for-each-ref refs/vtl/
+git -C ../content-restored for-each-ref refs/tags/vtl/releases/ refs/vtl/
 ```
 
 `npm run gc` 清理正式构建缓存中上次构建不再引用的分块。缓存损坏时，先确认没有待确认部署，停止预览，将 `.workspace/cache.json`、`.workspace/objects/` 和 `dist/` 移至备份位置后重新构建。

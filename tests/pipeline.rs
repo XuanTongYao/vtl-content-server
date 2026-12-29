@@ -110,7 +110,12 @@ impl Repo {
         success(self.run(&["prepare"]));
         let id = self.git(&["rev-parse", "refs/vtl/pending"]);
         success(self.run(&["confirm", &id]));
-        assert_eq!(id, self.git(&["rev-parse", "refs/vtl/releases"]));
+        assert!(
+            !self
+                .git(&["tag", "--points-at", "HEAD", "--list", "vtl/releases/*"])
+                .is_empty()
+        );
+        assert!(self.git(&["for-each-ref", "refs/vtl/pending"]).is_empty());
     }
 
     fn raw(&self, path: &str) -> Vec<u8> {
@@ -173,7 +178,7 @@ fn locals_use_existing_keys_and_stay_out_of_releases() {
     assert_eq!(fs::read(index).unwrap(), saved);
     repo.fails("build", "no committed packages under products/");
     assert!(!root.join("code/dist").exists());
-    assert!(repo.git(&["for-each-ref", "refs/vtl/"]).is_empty());
+    assert!(repo.git(&["for-each-ref", "refs/tags/vtl/"]).is_empty());
 }
 
 #[test]
@@ -213,7 +218,7 @@ fn locals_read_the_worktree_without_changing_git() {
     assert_eq!(repo.git(&["rev-parse", "HEAD"]), head);
     assert_eq!(repo.git(&["status", "--porcelain", "-uall"]), status);
     assert_eq!(repo.git(&["ls-files", "--stage"]), staged);
-    assert!(repo.git(&["for-each-ref", "refs/vtl/"]).is_empty());
+    assert!(repo.git(&["for-each-ref", "refs/tags/vtl/"]).is_empty());
 
     let raw = fs::read(dist.join("products/game/index.json")).unwrap();
     let jws: Value = serde_json::from_slice(&raw).unwrap();
@@ -274,8 +279,144 @@ fn selected_repository_owns_the_worktree_and_release_history() {
     run(&["prepare"]);
     let id = other.git(&["rev-parse", "refs/vtl/pending"]);
     run(&["confirm", &id]);
-    assert_eq!(id, other.git(&["rev-parse", "refs/vtl/releases"]));
-    assert!(repo.git(&["for-each-ref", "refs/vtl/"]).is_empty());
+    assert_eq!(
+        other.git(&["rev-parse", "HEAD"]),
+        other.git(&["rev-parse", "refs/tags/vtl/releases/1^{commit}"])
+    );
+    assert!(other.git(&["for-each-ref", "refs/vtl/pending"]).is_empty());
+    assert!(repo.git(&["for-each-ref", "refs/tags/vtl/"]).is_empty());
+}
+
+#[test]
+fn release_tags_are_incremental_and_confirmation_checks_history() {
+    let repo = Repo::new();
+    repo.config("game/base", "1.0.0", "");
+    repo.put("game/base/versions/1.0.0/data", "one");
+    repo.config("app/base", "1.0.0", "");
+    repo.put("app/base/versions/1.0.0/data", "same");
+    repo.commit();
+    let first = repo.git(&["rev-parse", "HEAD"]);
+    repo.publish();
+    let releases = "refs/tags/vtl/releases/1";
+    let pending = "refs/vtl/pending";
+    let old = repo.git(&["rev-parse", releases]);
+    let message = |name: &str| -> Value {
+        serde_json::from_str(&repo.git(&["for-each-ref", "--format=%(contents)", name])).unwrap()
+    };
+    assert_eq!(message(releases)["hashes"].as_object().unwrap().len(), 2);
+    repo.config("game/base", "1.1.0", "exclude_versions=['1.0.0']");
+    repo.put("game/base/versions/1.1.0/data", "two");
+    repo.commit();
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    success(repo.run(&["prepare"]));
+    let id = repo.git(&["rev-parse", pending]);
+    assert_eq!(repo.git(&["tag", "--list"]), "vtl/releases/1");
+    let delta = message(pending);
+    assert_eq!(delta["previous"], old);
+    assert_eq!(delta["hashes"].as_object().unwrap().len(), 1);
+    assert_eq!(delta["indexes"].as_object().unwrap().len(), 1);
+    assert_eq!(delta["added"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["removed"].as_array().unwrap().len(), 1);
+    let snapshot: Value = serde_json::from_str(&success(repo.run(&["candidate"]))).unwrap();
+    assert_eq!(snapshot["indexes"].as_object().unwrap().len(), 2);
+    assert_eq!(snapshot["added"].as_array().unwrap().len(), 1);
+    repo.git(&["update-ref", releases, &first]);
+    assert!(!repo.run(&["confirm", &id]).status.success());
+    assert_eq!(repo.git(&["rev-parse", pending]), id);
+    repo.git(&["update-ref", releases, &old]);
+    repo.git(&["checkout", "--detach", &first]);
+    success(repo.run(&["confirm", &id]));
+    assert_eq!(repo.git(&["rev-parse", releases]), old);
+    assert_eq!(repo.git(&["rev-parse", "vtl/releases/2"]), id);
+    assert_eq!(repo.git(&["rev-parse", "vtl/releases/2^{commit}"]), head);
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), first);
+    assert_eq!(repo.git(&["rev-list", "--count", "--all"]), "2");
+    repo.git(&["checkout", "--detach", &head]);
+    fs::remove_dir_all(repo.0.path().join("content/products/app")).unwrap();
+    repo.commit();
+    repo.publish();
+    assert_eq!(
+        message("refs/tags/vtl/releases/3")["indexes"],
+        serde_json::json!({"app":null})
+    );
+    repo.publish();
+    let unchanged = message("refs/tags/vtl/releases/4");
+    for field in ["hashes", "indexes"] {
+        assert!(unchanged[field].as_object().unwrap().is_empty());
+    }
+    for field in ["added", "removed"] {
+        assert!(unchanged[field].as_array().unwrap().is_empty());
+    }
+    repo.git(&["tag", "-d", "vtl/releases/2"]);
+    repo.fails("build", "missing or conflicting release history");
+}
+
+#[test]
+fn ordinary_tag_push_and_clone_preserve_incremental_history() {
+    let repo = Repo::new();
+    repo.config("game/base", "1.0.0", "");
+    let path = "game/base/versions/1.0.0/data";
+    repo.put(path, "one");
+    repo.commit();
+    repo.git(&["init", "--bare", "-b", "main", "../remote.git"]);
+    repo.git(&["remote", "add", "origin", "../remote.git"]);
+    repo.publish();
+    repo.git(&["push", "origin", "main"]);
+    repo.git(&["push", "origin", "--tags"]);
+    repo.config("game/base", "2.0.0", "exclude_versions=['1.0.0']");
+    repo.put("game/base/versions/2.0.0/data", "two");
+    repo.commit();
+    success(repo.run(&["prepare"]));
+    repo.git(&["push", "origin", "--tags"]);
+    assert_eq!(
+        repo.git(&["--git-dir=../remote.git", "tag", "-l"]),
+        "vtl/releases/1"
+    );
+    let id = repo.git(&["rev-parse", "refs/vtl/pending"]);
+    success(repo.run(&["confirm", &id]));
+    repo.git(&["push", "origin", "main"]);
+    repo.git(&["push", "origin", "--tags"]);
+    repo.git(&["clone", "../remote.git", "../restored"]);
+    let restored = repo.0.path().join("restored");
+    let git = |args: &[&str]| {
+        success(
+            Command::new("git")
+                .current_dir(&restored)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    assert_eq!(git(&["tag", "-l"]), "vtl/releases/1\nvtl/releases/2");
+    let build = || {
+        repo.tool()
+            .env("VTL_CONTENT_DIR", &restored)
+            .arg("build")
+            .output()
+            .unwrap()
+    };
+    success(build());
+    write(restored.join("products").join(path), "changed");
+    write(
+        restored.join("products/game/base/package.toml"),
+        "schema_version=1\npackage='base'\ncurrent='1.0.0'\n",
+    );
+    git(&["add", "products"]);
+    git(&[
+        "-c",
+        "user.name=VTL tests",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--no-gpg-sign",
+        "-m",
+        "replace",
+    ]);
+    let result = build();
+    assert!(
+        !result.status.success()
+            && String::from_utf8_lossy(&result.stderr).contains("immutable published version")
+    );
 }
 
 #[test]

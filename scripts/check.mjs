@@ -27,12 +27,12 @@ async function fetchChecked(base, path, sha, immutable) {
 }
 
 // Compare exact bytes with the candidate verified by Rust, then prefer previously unseen objects.
-export async function checkSite(url, record, previous) {
+export async function checkSite(url, record) {
   const base = new URL(url);
   if (base.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(base.hostname)) {
     throw Error('Use HTTPS for remote verification');
   }
-  const known = new Set(previous.objects);
+  const newChunks = new Set(record.added);
   const sampled = new Set();
   for (const [product, jws] of Object.entries(record.indexes)) {
     const path = 'products/' + encodeURIComponent(product) + '/index.json';
@@ -46,13 +46,13 @@ export async function checkSite(url, record, previous) {
     for (const pkg of index.packages) {
       const versions = [...pkg.versions.stable, ...pkg.versions.unstable];
       const prefix = [product, pkg.package, pkg.platform, ''].join('/');
-      const added = versions.filter(v => !previous.hashes?.[prefix + v.version]);
+      const added = versions.filter(v => v.version === 'persistent' || Object.hasOwn(record.hashes, prefix + v.version));
       const sample = added.length ? added : [versions.find(v => v.version === pkg.current)];
       for (const release of sample) {
         const sha = hashHex(release.manifest_sha512);
         const manifest = JSON.parse(await fetchChecked(base, `manifests/${sha}.json`, sha, true));
         const chunks = manifest.files.flatMap(file => file.chunks);
-        const chunk = chunks.find(c => !sampled.has(c.sha512) && !known.has(hashHex(c.sha512))) ?? chunks[0];
+        const chunk = chunks.find(c => !sampled.has(c.sha512) && newChunks.has(hashHex(c.sha512))) ?? chunks[0];
         if (chunk && !sampled.has(chunk.sha512)) {
           const hex = hashHex(chunk.sha512);
           await fetchChecked(base, `objects/${hex}.bin`, hex, true);

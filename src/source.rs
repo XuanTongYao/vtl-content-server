@@ -21,10 +21,18 @@ static CONTENT: LazyLock<PathBuf> = LazyLock::new(|| {
         .unwrap_or_else(|| PathBuf::from("../content"))
 });
 
-pub fn check_build_inputs(keys: &Path) -> Result<()> {
-    let content = CONTENT
+pub fn has_content() -> Result<bool> {
+    Ok(CONTENT.try_exists()?)
+}
+
+pub fn repository() -> Result<PathBuf> {
+    CONTENT
         .canonicalize()
-        .with_context(|| format!("content repository: {}", CONTENT.display()))?;
+        .with_context(|| format!("content repository: {}", CONTENT.display()))
+}
+
+pub fn check_build_inputs(keys: &Path) -> Result<()> {
+    let content = repository()?;
     let key_root = keys
         .try_exists()?
         .then(|| keys.canonicalize())
@@ -33,7 +41,7 @@ pub fn check_build_inputs(keys: &Path) -> Result<()> {
         if output.try_exists()? {
             let output = output.canonicalize()?;
             ensure!(
-                !content.starts_with(&output),
+                !content.starts_with(&output) && !output.starts_with(&content),
                 "content repository must be outside build directories: {}",
                 CONTENT.display()
             );
@@ -49,7 +57,7 @@ pub fn check_build_inputs(keys: &Path) -> Result<()> {
     Ok(())
 }
 
-fn git_cmd() -> Command {
+pub fn git_cmd() -> Command {
     let mut cmd = Command::new("git");
     // Never discover a parent repository when the selected directory is not a Git root.
     cmd.args(["--no-optional-locks", "-C"])

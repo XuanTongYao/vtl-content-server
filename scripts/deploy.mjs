@@ -8,17 +8,13 @@ const wrangler = resolve('node_modules/wrangler/bin/wrangler.js');
 const run = (cmd, args, env = {}) => execFileSync(cmd, args, {
   stdio: 'inherit', env: { ...process.env, ...env }
 });
-const tool = (...args) => run('cargo', ['+stable', 'run', '--locked', '--release', '--', ...args]);
-const content = process.env.VTL_CONTENT_DIR || '../content';
-const git = (...args) => execFileSync('git', ['-C', content, '--git-dir=.git', ...args], {
-  encoding: 'utf8', maxBuffer: 128 * 1024 * 1024
-}).trim();
+const cargo = ['+stable', 'run', '--locked', '--release', '--'];
+const tool = (...args) => run('cargo', [...cargo, ...args]);
 
 function candidate() {
-  const id = git('rev-parse', '--verify', 'refs/vtl/pending');
-  const record = JSON.parse(git('show', id + ':releases.json'));
-  const previous = record.previous ? JSON.parse(git('show', record.previous + ':releases.json')) : {};
-  return { id, record, previous };
+  return JSON.parse(execFileSync('cargo', [...cargo, 'candidate'], {
+    encoding: 'utf8', maxBuffer: 128 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit']
+  }));
 }
 
 async function deploy() {
@@ -26,7 +22,8 @@ async function deploy() {
     throw Error('Deployment does not accept flags. For a local preflight use npm run locals:dry-run or npx wrangler deploy --dry-run.');
   }
   tool('prepare');
-  const { id, record, previous } = candidate();
+  const record = candidate();
+  const { id } = record;
   const output = resolve('.workspace', id + '.jsonl');
   writeFileSync(output, '');
   run(process.execPath, [wrangler, 'deploy', '--message', 'vtl-' + id], {
@@ -39,17 +36,19 @@ async function deploy() {
   console.log('Release recorded. Checking live version', result.version_id);
   const url = result.targets.find(s => s.startsWith('https://'));
   if (!url) throw Error('Release recorded, but no HTTPS target was returned for verification.');
-  await checkSite(url, record, previous);
+  await checkSite(url, record);
 }
 
 async function recover() {
-  const { id, record, previous } = candidate();
-  console.log('Pending deployment: vtl-' + id);
-  if (option === '--discard' && argument === id) {
-    // Only after the operator has established that the upload never went live.
-    tool('discard', id);
+  if (option === '--discard') {
+    // An unpublished candidate can be discarded even if another release took its number.
+    if (!argument) throw Error('Expected the full pending deployment ID');
+    tool('discard', argument);
     return;
   }
+  const record = candidate();
+  const { id } = record;
+  console.log('Pending deployment: vtl-' + id);
   const history = execFileSync(process.execPath, [wrangler, 'deployments', 'list'], {
     encoding: 'utf8', stdio: ['inherit', 'pipe', 'inherit'], env: { ...process.env, NO_COLOR: '1' }
   });
@@ -58,7 +57,7 @@ async function recover() {
     throw Error('Check deployment history. To confirm, run npm run recover -- https://<worker>.<account>.workers.dev');
   }
   tool('verify');
-  await checkSite(option, record, previous);
+  await checkSite(option, record);
   tool('confirm', id);
 }
 

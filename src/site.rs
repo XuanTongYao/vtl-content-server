@@ -1,6 +1,6 @@
 use crate::{
     chunk::Cache,
-    ledger::{self, Ledger, PENDING, RELEASES},
+    ledger::{self, Delta, Ledger},
     manifest::*,
     processors,
     signing::{Jws, ProductKey},
@@ -26,6 +26,22 @@ pub fn run() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let op = args.first().map(String::as_str).unwrap_or("help");
     let work = Path::new(".workspace");
+    if source::has_content()? {
+        let content = source::repository()?;
+        ensure!(
+            !env::current_dir()?.canonicalize()?.starts_with(&content),
+            "code must be outside the content repository"
+        );
+        for output in [work, &work.join("objects")] {
+            if output.try_exists()? {
+                let path = output.canonicalize()?;
+                ensure!(
+                    !path.starts_with(&content) && !content.starts_with(&path),
+                    "content repository must be outside build directories"
+                );
+            }
+        }
+    }
     fs::create_dir_all(work)?;
     let lock = fs::File::create(work.join("build.lock"))?;
     lock.try_lock()
@@ -34,6 +50,7 @@ pub fn run() -> Result<()> {
         "build" | "prepare" | "locals" => build(op, &key_dir()),
         "gc" => Cache::load(work)?.gc(),
         "verify" => verify::site(Path::new("dist"), &key_dir()),
+        "candidate" => ledger::candidate(),
         "confirm" | "discard" => ledger::resolve(
             args.get(1).context("candidate id required")?,
             op == "confirm",
@@ -66,17 +83,12 @@ fn build(op: &str, keys: &Path) -> Result<()> {
     } else {
         (Path::new(".workspace"), Path::new("dist"))
     };
-    let mut ledger = Ledger::default();
-    if !locals {
-        ensure!(
-            ledger::reference(PENDING)?.is_none(),
-            "pending deployment: run npm run recover"
-        );
-        if let Some(id) = ledger::reference(RELEASES)? {
-            ledger = ledger::load(&id)?;
-            ledger.previous = Some(id);
-        }
-    }
+    let mut ledger = if locals {
+        Ledger::default()
+    } else {
+        Ledger::for_build()?
+    };
+    let mut delta = Delta::default();
     let mut blobs = if locals {
         Blobs::Worktree
     } else {
@@ -86,7 +98,6 @@ fn build(op: &str, keys: &Path) -> Result<()> {
         Blobs::Worktree => println!("Building locals from the working tree"),
         Blobs::Git { head, .. } => {
             println!("Building products at {head}");
-            ledger.source.clone_from(head);
         }
     }
     let inputs = source::snapshot(&mut blobs)?;
@@ -140,7 +151,7 @@ fn build(op: &str, keys: &Path) -> Result<()> {
             };
             let raw = serde_json::to_vec(&value)?;
             let digest = hash(&raw);
-            ledger.record(&value, &digest)?;
+            ledger.record(&mut delta, &value, &digest)?;
             write_asset(&stage, &manifest_path(&digest), &raw)?;
             versions.push(
                 Release {
@@ -157,7 +168,6 @@ fn build(op: &str, keys: &Path) -> Result<()> {
             versions,
         });
     }
-    let previous = std::mem::take(&mut ledger.indexes);
     for (product, packages) in products {
         let dir = keys.join(&product);
         let key = ProductKey::load(&dir)?;
@@ -180,20 +190,25 @@ fn build(op: &str, keys: &Path) -> Result<()> {
         let cached = fs::read(dist.join(&path))
             .ok()
             .and_then(|b| serde_json::from_slice::<Jws>(&b).ok());
-        let last = previous.get(&product);
-        let jws = key.sign(&dir, &bytes, last.into_iter().chain(cached.as_ref()))?;
-        if last != Some(&jws) {
-            println!("Changed product: {product}");
-        }
+        let last = ledger.indexes.remove(&product);
+        let jws = key.sign(&dir, &bytes, last.iter().chain(cached.as_ref()))?;
         write_asset(&stage, &path, &serde_json::to_vec(&jws)?)?;
-        ledger.indexes.insert(product, jws);
+        if last.as_ref() != Some(&jws) {
+            println!("Changed product: {product}");
+            delta.indexes.insert(product, Some(jws));
+        }
     }
-    for removed in previous.keys().filter(|p| !ledger.indexes.contains_key(*p)) {
+    for removed in std::mem::take(&mut ledger.indexes).into_keys() {
         println!("Removed product: {removed}");
+        delta.indexes.insert(removed, None);
     }
     verify::site(&stage, keys)?;
     if !locals {
-        ledger.objects = cache.save()?;
+        let objects = cache.save()?;
+        if op == "prepare" {
+            delta.added = objects.difference(&ledger.objects).cloned().collect();
+            delta.removed = ledger.objects.difference(&objects).cloned().collect();
+        }
     }
     if backup.exists() {
         fs::remove_dir_all(&backup)?;
@@ -215,8 +230,10 @@ fn build(op: &str, keys: &Path) -> Result<()> {
     if backup.exists() {
         fs::remove_dir_all(backup)?;
     }
-    if op == "prepare" {
-        ledger.prepare()?;
+    if op == "prepare"
+        && let Blobs::Git { head, .. } = &blobs
+    {
+        ledger.prepare(head, delta)?;
     }
     Ok(())
 }
