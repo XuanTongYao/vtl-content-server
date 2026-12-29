@@ -1,15 +1,9 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import {
-  cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync
+  cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-
-// Resolve directory links even when the last components do not exist yet.
-function physicalPath(path) {
-  let parent = path;
-  while (!existsSync(parent) && dirname(parent) !== parent) parent = dirname(parent);
-  return resolve(realpathSync.native(parent), relative(parent, path));
-}
+import { basename, dirname, join, resolve } from 'node:path';
+import { checkInputDirectory } from './build-paths.mjs';
 
 function createRepository(dir) {
   const template = resolve(import.meta.dirname, '../content_template');
@@ -27,14 +21,7 @@ function createRepository(dir) {
     'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE']) {
     delete env[key];
   }
-  const git = (...args) => execFileSync('git', args, { cwd: dir, env, stdio: 'inherit' });
-  git('init', '-q', '-b', 'main');
-  git('-c', 'core.excludesFile=', 'add', '--', ...files);
-  const hasIdentity = ['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT'].every(key =>
-    spawnSync('git', ['-c', 'user.useConfigOnly=true', 'var', key], { cwd: dir, env, stdio: 'ignore' }).status === 0
-  );
-  const identity = hasIdentity ? [] : ['-c', 'user.name=VTL Content Server', '-c', 'user.email=vtl@example.invalid'];
-  git(...identity, 'commit', '-q', '-m', 'Initialize VTL content repository');
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir, env, stdio: 'inherit' });
 }
 
 function init() {
@@ -52,15 +39,9 @@ function init() {
     throw Error('Content repository requires a new or empty directory: ' + dir);
   }
 
-  const target = physicalPath(dir);
-  for (const name of ['.workspace', 'dist']) {
-    const path = relative(physicalPath(resolve(name)), target);
-    if (!isAbsolute(path) && path.split(sep)[0] !== '..') {
-      throw Error('Content repository must be outside build directories: ' + dir);
-    }
-  }
+  checkInputDirectory(dir, 'Content repository');
 
-  // Finish the first commit before making any template files visible at the destination.
+  // Finish initialization before making any template files visible at the destination.
   if (!existing) mkdirSync(dirname(dir), { recursive: true });
   const stage = mkdtempSync(join(existing ? dir : dirname(dir), '.vtl-init-'));
   try {

@@ -56,7 +56,7 @@ fn hash_base64(hex: &str) -> Result<String> {
 }
 
 fn build(op: &str, keys: &Path) -> Result<()> {
-    source::check_content_location()?;
+    source::check_build_inputs(keys)?;
     let locals = op == "locals";
     let (work, dist) = if locals {
         (

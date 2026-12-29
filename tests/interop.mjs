@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { generateKeyPairSync, createHash, createVerify, sign, verify } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, createVerify, sign, verify } from 'node:crypto';
+import { copyFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { checkSite } from '../scripts/check.mjs';
@@ -21,15 +21,11 @@ function workspace(t) {
 }
 
 function createKeys(keys) {
-  mkdirSync(keys, { recursive: true });
-  const { publicKey, privateKey } = generateKeyPairSync('ec', {
-    namedCurve: 'secp521r1',
-    publicKeyEncoding: { type: 'spki', format: 'pem' },
-    privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
-  });
-  writeFileSync(join(keys, 'private.pem'), privateKey, { mode: 0o600, flag: 'wx' });
-  writeFileSync(join(keys, 'public.pem'), publicKey, { flag: 'wx' });
-  return { publicKey, privateKey };
+  execFileSync(process.execPath, ['scripts/generate-keys.mjs', keys]);
+  return {
+    publicKey: readFileSync(join(keys, 'public.pem')),
+    privateKey: readFileSync(join(keys, 'private.pem'))
+  };
 }
 
 function templateWorkspace(t) {
@@ -44,6 +40,32 @@ function templateWorkspace(t) {
   return { root, code, env, init };
 }
 
+test('key generation uses only the requested directory and never overwrites a key pair', t => {
+  const { root, code, env } = templateWorkspace(t);
+  env.VTL_KEYS_DIR = join(root, 'unused');
+  mkdirSync(join(code, 'scripts'));
+  for (const file of ['generate-keys.mjs', 'build-paths.mjs']) {
+    copyFileSync(join('scripts', file), join(code, 'scripts', file));
+  }
+  const generate = (...args) => execFileSync(process.execPath, ['scripts/generate-keys.mjs', ...args],
+    { cwd: code, env, stdio: 'pipe' });
+  assert.throws(() => generate(), /Usage/);
+  assert.throws(() => generate('one', 'two'), /Usage/);
+  for (const path of ['dist/demo', '.workspace/locals/staging/demo']) {
+    assert.throws(() => generate(path), /outside build directories/);
+    assert.ok(!existsSync(join(code, path)));
+  }
+  const dir = '../keys/星际 Demo';
+  generate(dir);
+  assert.ok(!existsSync(env.VTL_KEYS_DIR));
+  const pair = () => ['private.pem', 'public.pem'].map(file => readFileSync(join(code, dir, file), 'utf8'));
+  const before = pair();
+  assert.match(before[0], /^-----BEGIN PRIVATE KEY-----/);
+  assert.match(before[1], /^-----BEGIN PUBLIC KEY-----/);
+  assert.throws(() => generate(dir), /EEXIST/);
+  assert.deepEqual(pair(), before);
+});
+
 test('explicit initialization honors path priority and refuses to overwrite files', t => {
   const { root, env, init } = templateWorkspace(t);
   const custom = join(root, '测试 content');
@@ -57,8 +79,10 @@ test('explicit initialization honors path priority and refuses to overwrite file
   assert.ok(existsSync(join(chosen, '.git', 'HEAD')) && !existsSync(custom));
   init();
   assert.ok(existsSync(join(custom, '.git', 'HEAD')));
-  const author = execFileSync('git', ['log', '-1', '--format=%an <%ae>'], { cwd: custom, encoding: 'utf8' });
-  assert.equal(author.trim(), 'VTL tests <test@example.invalid>');
+  for (const dir of [chosen, custom]) {
+    assert.equal(execFileSync('git', ['-C', dir, 'for-each-ref']).length, 0);
+    assert.equal(execFileSync('git', ['-C', dir, 'ls-files']).length, 0);
+  }
   const readme = join(custom, 'README.md');
   writeFileSync(readme, 'keep');
   assert.throws(() => init(), /new or empty directory/);
@@ -66,7 +90,7 @@ test('explicit initialization honors path priority and refuses to overwrite file
   assert.ok(!existsSync(join(root, 'content')));
 });
 
-test('first commit uses the new repository and includes globally ignored template files', t => {
+test('initialization isolates Git paths and copies even globally ignored files', t => {
   const { root, env, init } = templateWorkspace(t);
   const content = join(root, 'content');
   const ignore = join(root, 'ignore');
@@ -77,14 +101,13 @@ test('first commit uses the new repository and includes globally ignored templat
   init();
   assert.ok(!existsSync(env.GIT_DIR) && !existsSync(env.GIT_INDEX_FILE));
   const file = 'locals/星际 Demo/base/versions/1.1.0/hello.txt';
-  const committed = execFileSync('git', ['-C', content, 'show', 'HEAD:' + file]);
-  assert.deepEqual(committed, readFileSync(join(content, file)));
+  assert.deepEqual(readFileSync(join(content, file)), readFileSync(join('content_template', file)));
 });
 
-test('failed first commit leaves both missing and empty destinations ready for retry', t => {
+test('failed git init leaves both missing and empty destinations ready for retry', t => {
   const { root, env, init } = templateWorkspace(t);
   const content = join(root, 'content');
-  writeFileSync(env.GIT_CONFIG_GLOBAL, '[commit]\ngpgSign = true\n[gpg]\nprogram = vtl-missing-test-signer\n');
+  writeFileSync(env.GIT_CONFIG_GLOBAL, '[invalid\n');
   assert.throws(() => init('--if-missing'));
   assert.ok(!existsSync(content));
   mkdirSync(content);
@@ -113,16 +136,36 @@ test('initialization and builds keep content repositories out of replaceable dir
   }
 });
 
-test('automatic initialization commits a buildable template without configuring Git identity', async t => {
+test('builds reject key directories before removing or replacing any outputs', t => {
+  const { code, env, init } = templateWorkspace(t);
+  init();
+  for (const path of ['dist', '.workspace/staging', '.workspace/previous',
+    '.workspace/locals/dist', '.workspace/locals/staging', '.workspace/locals/previous']) {
+    env.VTL_KEYS_DIR = join(path, 'keys');
+    const dir = join(code, env.VTL_KEYS_DIR, '星际 Demo');
+    mkdirSync(dir, { recursive: true });
+    const key = join(dir, 'private.pem');
+    writeFileSync(key, 'keep');
+    for (const op of ['locals', 'build', 'prepare']) {
+      assert.throws(() => execFileSync(binary, [op], { cwd: code, env, stdio: 'pipe' }),
+        /key directory must be outside build directories/);
+      assert.equal(readFileSync(key, 'utf8'), 'keep');
+    }
+  }
+});
+
+test('automatic initialization leaves a buildable template untracked without Git identity', async t => {
   const { root, code, env, init } = templateWorkspace(t);
   const content = join(root, 'content');
   const git = (...args) => execFileSync('git', args, { cwd: content, env, encoding: 'utf8' }).trim();
   init('--if-missing');
   assert.equal(git('branch', '--show-current'), 'main');
-  assert.equal(git('log', '--format=%an <%ae>'), 'VTL Content Server <vtl@example.invalid>');
+  assert.equal(git('for-each-ref'), '');
+  assert.equal(git('ls-files'), '');
   assert.ok(!existsSync(env.GIT_CONFIG_GLOBAL));
   assert.doesNotMatch(git('config', '--local', '--list'), /user\.(name|email)=/);
-  assert.equal(git('status', '--porcelain'), '');
+  const status = git('status', '--porcelain');
+  assert.match(status, /\?\? locals\//);
   assert.deepEqual(readdirSync(join(content, 'products')), []);
   assert.ok(!existsSync(join(root, 'keys')));
   const product = '星际 Demo';
@@ -158,13 +201,13 @@ test('automatic initialization commits a buildable template without configuring 
   assert.ok(verifier.verify({ key: publicKey, dsaEncoding: 'der' }, signature));
   assert.ok(!verify('sha512', Buffer.from('changed'), { key: publicKey, dsaEncoding: 'der' }, signature));
   assert.ok(!existsSync(input + '.sig'));
-  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(git('status', '--porcelain'), status);
   execFileSync(binary, ['locals'], { cwd: code, env });
   assert.deepEqual(JSON.parse(readFileSync(join(dist, 'products', product, 'index.json'))), jws);
-  const head = git('rev-parse', 'HEAD');
   writeFileSync(join(content, 'README.md'), 'keep');
   init('--if-missing');
-  assert.equal(git('rev-parse', 'HEAD'), head);
+  assert.equal(git('for-each-ref'), '');
+  assert.equal(git('ls-files'), '');
   assert.equal(readFileSync(join(content, 'README.md'), 'utf8'), 'keep');
 });
 

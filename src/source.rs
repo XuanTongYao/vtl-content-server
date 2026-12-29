@@ -21,16 +21,28 @@ static CONTENT: LazyLock<PathBuf> = LazyLock::new(|| {
         .unwrap_or_else(|| PathBuf::from("../content"))
 });
 
-pub fn check_content_location() -> Result<()> {
-    let root = CONTENT
+pub fn check_build_inputs(keys: &Path) -> Result<()> {
+    let content = CONTENT
         .canonicalize()
         .with_context(|| format!("content repository: {}", CONTENT.display()))?;
+    let key_root = keys
+        .try_exists()?
+        .then(|| keys.canonicalize())
+        .transpose()?;
     for output in [Path::new(".workspace"), Path::new("dist")] {
         if output.try_exists()? {
+            let output = output.canonicalize()?;
             ensure!(
-                !root.starts_with(output.canonicalize()?),
+                !content.starts_with(&output),
                 "content repository must be outside build directories: {}",
                 CONTENT.display()
+            );
+            ensure!(
+                !key_root
+                    .as_ref()
+                    .is_some_and(|root| root.starts_with(&output)),
+                "key directory must be outside build directories: {}",
+                keys.display()
             );
         }
     }
